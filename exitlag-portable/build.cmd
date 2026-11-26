@@ -7,9 +7,11 @@ if not exist "%CSC%" (
     exit /b 1
 )
 
-"%CSC%" /nologo /target:exe /platform:anycpu /optimize+ /debug- /warn:4 ^
-    /r:System.dll /r:System.Core.dll /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
-    /out:"ExitLagSpoofer.exe" ^
+rem x64 is not optional: the target process is 64-bit and a 32-bit tool
+rem cannot enumerate or patch its modules.
+"%CSC%" /nologo /target:exe /platform:x64 /optimize+ /debug- /warn:4 ^
+    /r:System.dll /r:System.Core.dll ^
+    /out:"ExitLagPatch.exe" ^
     "src\Program.cs"
 
 if errorlevel 1 (
@@ -17,5 +19,5 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [+] built ExitLagSpoofer.exe
-for %%F in ("ExitLagSpoofer.exe") do echo [+] size %%~zF bytes
+echo [+] built ExitLagPatch.exe
+for %%F in ("ExitLagPatch.exe") do echo [+] size %%~zF bytes

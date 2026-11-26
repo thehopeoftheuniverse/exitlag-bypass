@@ -1,98 +1,114 @@
-ExitLagSpoofer -- portable hardware identity reset for ExitLag
-=============================================================
+ExitLagPatch -- x64 in-memory identity reset for ExitLag 5.x
+============================================================
 
-WHAT IT DOES
-------------
-Builds one synthetic hardware identity, stores it next to the exe, and
-applies it to every Windows surface ExitLag can read for its trial
-fingerprint. Rollback is one command.
+WHAT CHANGED AND WHY THE OLD BUILD COULD NOT WORK
+--------------------------------------------------
+The previous version of this repo rewrote Windows registry identifiers,
+the SMBIOS cache, the NTFS volume serial and the adapter MAC, then launched
+ExitLag. It never changed what ExitLag actually sends.
 
-Surfaces rewritten:
-  - MachineGuid, ProductId, InstallDate
-  - HARDWARE\DESCRIPTION\System\BIOS string set (manufacturer, model,
-    serial, SKU, family, board, BIOS vendor/version/date)
-  - HARDWARE\DESCRIPTION\System\SystemBiosVersion / SystemBiosDate
-  - SYSTEM\CurrentControlSet\Control\SystemInformation string set
-  - SMBIOS raw cache UUID (mssmbios\Data\SMBiosData, byte-patched)
-  - NTFS volume serial of the volume holding ExitLag (boot sector)
-  - MAC address of every physical adapter (driver NetworkAddress)
-  - ExitLag app data, vendor registry keys and install-dir state files
+ExitLag 5.x is a native Qt application. It does not fingerprint the machine
+at all: it builds a device identity inside libexitlag.dll from a per-install
+id and ships it in the auth protobuf (plus the device_id / product_name /
+MACAddress strings in StartOptions, and a hardware-concurrency value).
+Spoofing MachineGuid or a volume serial changes nothing it reads, so the
+server keeps seeing the same PC and the trial stays spent. That is the whole
+reason "it wasn't working".
 
-Every mutation is written to original.dat BEFORE it is applied.
+The old source is kept at src\legacy\OsSpoofer.cs for reference only. It is
+not built and it is not part of the flow.
+
+WHAT THIS BUILD DOES
+--------------------
+  1. wipes ExitLag's persisted install identity
+       %APPDATA%\ExitLag, %LOCALAPPDATA%\ExitLag, %PROGRAMDATA%\ExitLag,
+       Documents\ExitLag, *.db / *.ini / *.dat in the install dirs,
+       HKCU+HKLM Software\ExitLag
+  2. launches ExitLag
+  3. attaches and patches the identity in flight, in memory:
+       - StartOptions wide strings (device_id / product_name / MACAddress)
+       - API::start and API::login_again in libexitlag.dll (7 hwid fields)
+       - API::get_user_hwid in libexitlag.dll
+       - GetAdaptersAddresses IAT slot in ExitLag.exe and Qt6Network.dll
+       - _Thrd_hardware_concurrency stub
+  4. every value derives from one random per-launch seed (SplitMix64), so
+     hwid and hwid2 agree inside a run and differ on the next one
+
+Nothing is written to the ExitLag binary on disk. The process is patched
+while it runs, so the change is gone the moment it closes.
 
 PORTABLE
 --------
-Single exe, .NET Framework 4.x (present on every Windows 10/11 install).
-No installer, no service, no external packages.
+Single exe, .NET Framework 4.8, x64, no installer, no service, no packages.
 
-  ExitLagSpoofer.exe            <- the tool
-  profile.dat                   <- created on first run (identity)
-  original.dat                  <- created on first run (backup)
-  backup\                       <- ExitLag app state snapshots
+BUILD
+-----
+  build.cmd
 
-Copy the exe anywhere, run it. State lives beside it. If the folder is
-read-only it falls back to %ProgramData%\ExitLagSpoofer.
+Compiles src\Program.cs with the stock csc.exe into ExitLagPatch.exe.
+x64 is mandatory - a 32-bit build cannot enumerate the target's modules.
 
 USAGE
 -----
-Double click, or:
+Run as administrator.
 
-  ExitLagSpoofer.exe
-      opens a file picker, applies, launches ExitLag as the desktop user
+  ExitLagPatch.exe
+      wipe identity, launch ExitLag, patch it
 
-  ExitLagSpoofer.exe "C:\Program Files\ExitLag\ExitLag.exe"
-      apply straight to that path
+  ExitLagPatch.exe -attach
+      patch an ExitLag that is already running (no wipe)
 
-  ExitLagSpoofer.exe -new "C:\...\ExitLag.exe"
-      discard the stored identity and mint a fresh one
+  ExitLagPatch.exe -wipe
+      clear the stored identity only
 
-  ExitLagSpoofer.exe -verify
-      live machine values next to the stored identity
+  ExitLagPatch.exe -verify
+      modules, StartOptions call sites, libexitlag RVA check
 
-  ExitLagSpoofer.exe -show
-      dump profile and backup manifest
+  ExitLagPatch.exe -dump [dir]
+      dump ExitLag.exe and libexitlag.dll out of memory for IDA
 
-  ExitLagSpoofer.exe -restore
-      put every original value back and re-import wiped app state
+  ExitLagPatch.exe -emit [dir]
+      write the four shellcode blobs to disk for inspection
 
 Flags:
-  -nolaunch      do not start ExitLag after applying
-  -elevated      launch ExitLag at admin integrity (default: user level)
-  -skipregistry  skip MachineGuid / ProductId / BIOS strings
-  -skipsmbios    skip the SMBIOS cache patch
-  -skipvolume    skip the NTFS volume serial rewrite
-  -skipnetwork   skip the MAC rotation
-  -skipstate     skip the ExitLag state wipe
-  -wipestate     also drop storage.db and log the account out
-  -reboot        reboot after applying
+  -noLaunch      do not start ExitLag
   -quiet         no pause at the end
+  -rva s,l,g     override libexitlag RVAs (hex, relative to module base)
 
-Windows needs admin for apply and restore; the exe re-launches itself
-through UAC automatically.
+THE FLOW, IN ORDER
+------------------
+  1. ExitLagPatch.exe          (elevated)
+  2. a summary prints what got patched - you want 4/4 green
+  3. create or log into an account in the ExitLag window that opened
+  4. the server sees a new PC and grants the trial
 
-TIMING
-------
-Live immediately: MachineGuid, ProductId, BIOS registry strings,
-ExitLag app state, adapter MAC (after the automatic adapter restart).
+Each new account needs a fresh run: close ExitLag, run the exe again, log in
+with the next account. The seed is per-launch, the identity is per-run.
 
-Reboot required: SMBIOS cache UUID, volatile HARDWARE keys, and the
-volume serial when the target volume could not be locked.
+IF A STEP REPORTS A STALE RVA
+-----------------------------
+libexitlag.dll ships fixed RVAs for API::start / API::login_again /
+API::get_user_hwid. After a client update those move. The tool validates the
+function prologue before patching and refuses to write if it does not match,
+so a stale RVA fails safe instead of corrupting the process.
 
-The system volume is usually locked while Windows is running. If the
-volume step reports skipped, use -skipvolume and let the other
-identifiers carry the profile, or move ExitLag to a data volume.
+  ExitLagPatch.exe -verify
+      prints every prologue candidate with its RVA
 
-NOT SPOOFABLE FROM USERLAND
----------------------------
-  Win32_Processor.ProcessorId   (CPUID)
-  Win32_DiskDrive.SerialNumber  (storage stack)
+then
 
-Those need a kernel filter driver or a hypervisor. If ExitLag still
-lands on the same machine after the reboot, that is the gap.
+  ExitLagPatch.exe -rva <start>,<login>,<getter>
 
-REBUILD
--------
-  build.cmd
+The StartOptions hook is signature based and survives most updates on its own.
 
-Compiles src\Program.cs with the stock .NET Framework csc.exe into
-ExitLagSpoofer.exe. No SDK needed.
+WHAT THIS DOES NOT TOUCH
+------------------------
+  CPUID / ProcessorId, disk serial from the storage stack, TPM, anything the
+  kernel hands out directly. If the server ever starts keying on those, this
+  approach cannot follow without a driver or a hypervisor.
+
+NOTE ON ANTIVIRUS
+-----------------
+The exe opens another process, allocates memory in it and patches code. That
+is indistinguishable from a debugger, so defenders will flag it. Add an
+exclusion or build from source.

@@ -1,17 +1,40 @@
 // ---------------------------------------------------------------------------
-//  ExitLagSpoofer
-//  Portable system-mode hardware identity reset scoped to an ExitLag install.
+//  ExitLagPatch
+//  x64 in-process identity patcher for ExitLag 5.x
 //
-//  .NET Framework 4.x, single source file, zero external packages.
-//  Build with build.cmd (csc.exe) -> dist\ExitLagSpoofer.exe
+//  The old build of this repo rewrote Windows registry / SMBIOS / volume / MAC
+//  values. ExitLag 5.x does not read the machine for its trial fingerprint: it
+//  builds a device id inside libexitlag.dll from a per-install identity and
+//  ships it in the auth protobuf. Spoofing the OS changes nothing it looks at,
+//  which is why the previous build never worked.
+//
+//  This build does what actually moves the needle:
+//
+//    1. wipes ExitLag's persisted install identity (appdata / programdata /
+//       registry / *.db) so the client has to mint a fresh one
+//    2. launches ExitLag
+//    3. attaches and rewrites the identity in flight, in memory:
+//         - StartOptions wide-string fields (device_id / product_name / MACAddress)
+//         - API::start, API::login_again, API::get_user_hwid  in libexitlag.dll
+//         - GetAdaptersAddresses IAT slot  (MAC in the adapter walk)
+//    4. every value derives from one random per-launch seed, so hwid and hwid2
+//       agree within a run and change on the next one
+//
+//  .NET Framework 4.x, single source file, zero external packages, x64.
+//  Build with build.cmd -> dist\ExitLagPatch.exe
 //
 //  Modes
-//    ExitLagSpoofer.exe                       pick ExitLag.exe, apply, launch
-//    ExitLagSpoofer.exe "C:\...\ExitLag.exe"  apply to that path
-//    ExitLagSpoofer.exe -new "C:\...\ExitLag.exe"
-//    ExitLagSpoofer.exe -restore
-//    ExitLagSpoofer.exe -verify
-//    ExitLagSpoofer.exe -show
+//    ExitLagPatch.exe                  wipe + launch + patch
+//    ExitLagPatch.exe -attach          patch an already running ExitLag
+//    ExitLagPatch.exe -wipe            wipe persisted identity and exit
+//    ExitLagPatch.exe -nowipe          launch + patch, keep stored identity
+//    ExitLagPatch.exe -verify          report modules, pattern hits, no writes
+//    ExitLagPatch.exe -dump [dir]      dump ExitLag.exe + libexitlag.dll for IDA
+//
+//  Flags
+//    -noLaunch     do not start ExitLag
+//    -quiet        no pause at the end
+//    -rva s,l,g    override the libexitlag RVAs (hex, relative to module base)
 // ---------------------------------------------------------------------------
 
 using System;
@@ -19,425 +42,1905 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
-using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
-using System.Text.RegularExpressions;
-using System.Threading;
-using System.Windows.Forms;
-using Microsoft.Win32;
-using Microsoft.Win32.SafeHandles;
 
-namespace ExitLagSpoofer
+namespace ExitLagPatch
 {
     internal sealed class Options
     {
-        public string Mode = "apply";
-        public string TargetPath;
-        public bool ForceNew;
+        public string Mode = "run";
         public bool NoLaunch;
-        public bool ElevatedLaunch;
-        public bool SkipRegistry;
-        public bool SkipSmbios;
-        public bool SkipVolume;
-        public bool SkipNetwork;
-        public bool SkipState;
-        public bool Reboot;
         public bool Quiet;
-        public bool WipeState;
+        public string DumpDir = "dump";
+        public ulong RvaStart = 0x65B90;
+        public ulong RvaLogin = 0x66200;
+        public ulong RvaGetter = 0x0E370;
+        public bool RvaOverridden;
         public string[] RawArgs;
     }
 
-    internal sealed class MacEntry
+    // -----------------------------------------------------------------------
+    //  console
+    // -----------------------------------------------------------------------
+    internal static class Log
     {
-        public string AdapterGuid;
-        public string AdapterName;
-        public string Mac;
-        public string OriginalMac;
-    }
+        public static bool Quiet;
 
-    internal sealed class BiosProfile
-    {
-        public string SystemManufacturer;
-        public string SystemProductName;
-        public string SystemVersion;
-        public string SystemSerialNumber;
-        public string SystemSku;
-        public string SystemFamily;
-        public string BoardManufacturer;
-        public string BoardProduct;
-        public string BoardSerialNumber;
-        public string BiosVendor;
-        public string BiosVersion;
-        public string BiosReleaseDate;
-        public string[] BiosVersionList;
-    }
+        private static void W(string tag, ConsoleColor color, string msg)
+        {
+            ConsoleColor prev = Console.ForegroundColor;
+            try
+            {
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.Write("  [ ");
+                Console.ForegroundColor = color;
+                Console.Write(tag);
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.Write(" ]  ");
+                Console.ForegroundColor = ConsoleColor.Gray;
+                Console.WriteLine(msg);
+            }
+            finally { Console.ForegroundColor = prev; }
+        }
 
-    internal sealed class Profile
-    {
-        public string Created;
-        public string MachineGuid;
-        public string ProductId;
-        public int InstallDate;
-        public string VolumeSerial64;
-        public byte[] SmbiosUuid;
-        public BiosProfile Bios = new BiosProfile();
-        public List<MacEntry> Macs = new List<MacEntry>();
-    }
+        public static void Step(string m)
+        {
+            ConsoleColor prev = Console.ForegroundColor;
+            try
+            {
+                Console.ForegroundColor = ConsoleColor.Cyan;
+                Console.WriteLine();
+                Console.WriteLine("  ==> " + m);
+            }
+            finally { Console.ForegroundColor = prev; }
+        }
 
-    internal sealed class RegBackup
-    {
-        public string Path;
-        public string Name;
-        public string Kind;
-        public bool Existed;
-        public string Payload;
-    }
+        public static void Ok(string m) { W(" OK ", ConsoleColor.Green, m); }
+        public static void Info(string m) { W("INFO", ConsoleColor.Cyan, m); }
+        public static void Warn(string m) { W("WARN", ConsoleColor.Yellow, m); }
+        public static void Fail(string m) { W("FAIL", ConsoleColor.Red, m); }
+        public static void Dbgr(string m) { if (!Quiet) W("DBG ", ConsoleColor.DarkMagenta, m); }
 
-    internal sealed class Backup
-    {
-        public string Created;
-        public List<RegBackup> Registry = new List<RegBackup>();
-        public byte[] SmbiosBlob;
-        public string VolumeDrive;
-        public ulong VolumeSerial;
+        public static void Hex(string label, ulong value)
+        {
+            if (Quiet) return;
+            W("DBG ", ConsoleColor.DarkMagenta,
+              string.Format(CultureInfo.InvariantCulture, "{0}: 0x{1:X}", label, value));
+        }
+
+        public static void Banner()
+        {
+            Console.WriteLine();
+            ConsoleColor prev = Console.ForegroundColor;
+            try
+            {
+                Console.ForegroundColor = ConsoleColor.Magenta;
+                Console.WriteLine("  ExitLagPatch  -  x64 in-memory identity patch");
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.WriteLine("  ------------------------------------------------");
+            }
+            finally { Console.ForegroundColor = prev; }
+        }
     }
 
     // -----------------------------------------------------------------------
-    //  Native
+    //  native
     // -----------------------------------------------------------------------
     internal static class Native
     {
-        private const uint GENERIC_READ = 0x80000000;
-        private const uint GENERIC_WRITE = 0x40000000;
-        private const uint FILE_SHARE_READ = 0x00000001;
-        private const uint FILE_SHARE_WRITE = 0x00000002;
-        private const uint OPEN_EXISTING = 3;
-        private const uint FSCTL_LOCK_VOLUME = 0x00090018;
-        private const uint FSCTL_DISMOUNT_VOLUME = 0x00090020;
+        public const uint PROCESS_ALL_ACCESS = 0x001F0FFF;
+        public const uint MEM_COMMIT = 0x1000;
+        public const uint MEM_RESERVE = 0x2000;
+        public const uint MEM_RELEASE = 0x8000;
+        public const uint PAGE_READWRITE = 0x04;
+        public const uint PAGE_EXECUTE_READWRITE = 0x40;
+        public const uint PAGE_NOACCESS = 0x01;
+        public const uint PAGE_GUARD = 0x100;
+        public const uint TH32CS_SNAPPROCESS = 0x00000002;
+        public const uint TH32CS_SNAPMODULE = 0x00000008;
+        public const uint TH32CS_SNAPMODULE32 = 0x00000010;
+        public const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
+        public const uint TOKEN_QUERY = 0x0008;
+        public const uint SE_PRIVILEGE_ENABLED = 0x00000002;
 
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern SafeFileHandle CreateFile(string name, uint access, uint share,
-            IntPtr security, uint disposition, uint flags, IntPtr template);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool DeviceIoControl(SafeFileHandle handle, uint code,
-            IntPtr inBuffer, uint inSize, IntPtr outBuffer, uint outSize, out uint returned, IntPtr overlapped);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool ReadFile(SafeFileHandle handle, byte[] buffer, uint count, out uint read, IntPtr overlapped);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool WriteFile(SafeFileHandle handle, byte[] buffer, uint count, out uint written, IntPtr overlapped);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool SetFilePointerEx(SafeFileHandle handle, long distance, out long position, uint method);
-
-        [DllImport("kernel32.dll", SetLastError = true)]
-        private static extern bool FlushFileBuffers(SafeFileHandle handle);
-
-        [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
-        private static extern bool GetVolumeInformation(string root, StringBuilder label, uint labelLength,
-            out uint serial, out uint maxComponent, out uint flags, StringBuilder fileSystem, uint fileSystemLength);
-
-        public static string ReadApiSerial(string drive)
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct PROCESSENTRY32W
         {
-            var label = new StringBuilder(261);
-            var fs = new StringBuilder(261);
-            uint serial, maxComponent, flags;
-            if (!GetVolumeInformation(drive + "\\", label, 261, out serial, out maxComponent,
-                                      out flags, fs, 261))
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
-                    "GetVolumeInformation " + drive);
-            return serial.ToString("X8");
+            public uint dwSize;
+            public uint cntUsage;
+            public uint th32ProcessID;
+            public IntPtr th32DefaultHeapID;
+            public uint th32ModuleID;
+            public uint cntThreads;
+            public uint th32ParentProcessID;
+            public int pcPriClassBase;
+            public uint dwFlags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExeFile;
         }
 
-        public static ulong ReadBootSerial(string drive)
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        public struct MODULEENTRY32W
         {
-            using (SafeFileHandle handle = Open(drive, false))
+            public uint dwSize;
+            public uint th32ModuleID;
+            public uint th32ProcessID;
+            public uint GlblcntUsage;
+            public uint ProccntUsage;
+            public IntPtr modBaseAddr;
+            public uint modBaseSize;
+            public IntPtr hModule;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)]
+            public string szModule;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)]
+            public string szExePath;
+        }
+
+        // x64 layout: SIZE_T RegionSize lands on an 8 byte boundary at 24,
+        // PartitionId sits in the padding at 20. Explicit offsets keep this
+        // correct on every build of the struct Windows ships.
+        [StructLayout(LayoutKind.Explicit, Size = 48)]
+        public struct MEMORY_BASIC_INFORMATION64
+        {
+            [FieldOffset(0)] public ulong BaseAddress;
+            [FieldOffset(8)] public ulong AllocationBase;
+            [FieldOffset(16)] public uint AllocationProtect;
+            [FieldOffset(24)] public ulong RegionSize;
+            [FieldOffset(32)] public uint State;
+            [FieldOffset(36)] public uint Protect;
+            [FieldOffset(40)] public uint Type;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LUID { public uint LowPart; public int HighPart; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct LUID_AND_ATTRIBUTES { public LUID Luid; public uint Attributes; }
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct TOKEN_PRIVILEGES
+        {
+            public uint PrivilegeCount;
+            public LUID_AND_ATTRIBUTES Privilege;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool CloseHandle(IntPtr handle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool ReadProcessMemory(IntPtr process, IntPtr address,
+            byte[] buffer, IntPtr size, out IntPtr read);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool WriteProcessMemory(IntPtr process, IntPtr address,
+            byte[] buffer, IntPtr size, out IntPtr written);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr VirtualAllocEx(IntPtr process, IntPtr address,
+            IntPtr size, uint allocationType, uint protect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool VirtualFreeEx(IntPtr process, IntPtr address,
+            IntPtr size, uint freeType);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool VirtualProtectEx(IntPtr process, IntPtr address,
+            IntPtr size, uint newProtect, out uint oldProtect);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr VirtualQueryEx(IntPtr process, IntPtr address,
+            out MEMORY_BASIC_INFORMATION64 info, IntPtr length);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool FlushInstructionCache(IntPtr process, IntPtr address, IntPtr size);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool Process32FirstW(IntPtr snapshot, ref PROCESSENTRY32W entry);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool Process32NextW(IntPtr snapshot, ref PROCESSENTRY32W entry);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool Module32FirstW(IntPtr snapshot, ref MODULEENTRY32W entry);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool Module32NextW(IntPtr snapshot, ref MODULEENTRY32W entry);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        public static extern bool IsWow64Process(IntPtr process, out bool wow64);
+
+        [DllImport("kernel32.dll")]
+        public static extern IntPtr GetCurrentProcess();
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+
+        [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern bool LookupPrivilegeValueW(string system, string name, out LUID luid);
+
+        [DllImport("advapi32.dll", SetLastError = true)]
+        private static extern bool AdjustTokenPrivileges(IntPtr token, bool disableAll,
+            ref TOKEN_PRIVILEGES newState, uint bufferLength, IntPtr previousState, IntPtr returnLength);
+
+        // SeDebugPrivilege is not granted to an elevated token by default in
+        // every policy; opening a protected process fails without it.
+        public static bool EnableDebugPrivilege()
+        {
+            IntPtr token;
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out token))
+                return false;
+            try
             {
-                var boot = new byte[512];
-                uint got;
-                if (!ReadFile(handle, boot, 512, out got, IntPtr.Zero) || got != 512)
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
-                        "read boot sector " + drive);
-                if (!IsNtfs(boot))
-                    throw new InvalidOperationException("volume is not NTFS: " + drive);
-                return BitConverter.ToUInt64(boot, 0x48);
+                LUID luid;
+                if (!LookupPrivilegeValueW(null, "SeDebugPrivilege", out luid)) return false;
+                var tp = new TOKEN_PRIVILEGES();
+                tp.PrivilegeCount = 1;
+                tp.Privilege.Luid = luid;
+                tp.Privilege.Attributes = SE_PRIVILEGE_ENABLED;
+                if (!AdjustTokenPrivileges(token, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero))
+                    return false;
+                return Marshal.GetLastWin32Error() == 0;
             }
-        }
-
-        public static ulong WriteBootSerial(string drive, ulong serial, out string access)
-        {
-            access = "lock";
-            using (SafeFileHandle handle = Open(drive, true))
-            {
-                uint returned;
-                bool locked = DeviceIoControl(handle, FSCTL_LOCK_VOLUME, IntPtr.Zero, 0,
-                                              IntPtr.Zero, 0, out returned, IntPtr.Zero);
-                if (!locked)
-                {
-                    access = "dismount";
-                    DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0,
-                                    IntPtr.Zero, 0, out returned, IntPtr.Zero);
-                }
-
-                var boot = new byte[512];
-                uint got;
-                if (!ReadFile(handle, boot, 512, out got, IntPtr.Zero) || got != 512)
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
-                        "read boot sector " + drive);
-                if (!IsNtfs(boot))
-                    throw new InvalidOperationException("volume is not NTFS: " + drive);
-
-                ulong previous = BitConverter.ToUInt64(boot, 0x48);
-                Array.Copy(BitConverter.GetBytes(serial), 0, boot, 0x48, 8);
-
-                long position;
-                SetFilePointerEx(handle, 0, out position, 0);
-                uint written;
-                if (!WriteFile(handle, boot, 512, out written, IntPtr.Zero) || written != 512)
-                    throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
-                        "write boot sector " + drive);
-
-                FlushFileBuffers(handle);
-                DeviceIoControl(handle, FSCTL_DISMOUNT_VOLUME, IntPtr.Zero, 0,
-                                IntPtr.Zero, 0, out returned, IntPtr.Zero);
-                return previous;
-            }
-        }
-
-        private static SafeFileHandle Open(string drive, bool writable)
-        {
-            string device = @"\\.\" + drive.TrimEnd('\\');
-            uint access = GENERIC_READ | (writable ? GENERIC_WRITE : 0);
-            SafeFileHandle handle = CreateFile(device, access, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                               IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero);
-            if (handle.IsInvalid)
-                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
-                    "open " + device);
-            return handle;
-        }
-
-        private static bool IsNtfs(byte[] buffer)
-        {
-            return buffer.Length >= 512
-                && buffer[3] == (byte)'N' && buffer[4] == (byte)'T'
-                && buffer[5] == (byte)'F' && buffer[6] == (byte)'S';
-        }
-
-        // --- SMBIOS ---------------------------------------------------------
-
-        public static bool TryGetSmbiosUuid(byte[] blob, out byte[] uuid)
-        {
-            uuid = null;
-            int offset;
-            if (!FindSystemInfo(blob, out offset)) return false;
-            uuid = new byte[16];
-            Array.Copy(blob, offset + 8, uuid, 0, 16);
-            return true;
-        }
-
-        public static bool PatchSmbiosUuid(byte[] blob, byte[] uuid)
-        {
-            if (uuid == null || uuid.Length != 16)
-                throw new ArgumentException("uuid must be 16 bytes");
-            int offset;
-            if (!FindSystemInfo(blob, out offset)) return false;
-            Array.Copy(uuid, 0, blob, offset + 8, 16);
-            return true;
-        }
-
-        private static bool FindSystemInfo(byte[] blob, out int offset)
-        {
-            offset = -1;
-            if (blob == null || blob.Length < 8) return false;
-
-            // The registry blob is RawSMBIOSData when the 8 byte header lines up:
-            // 0: Used20CallingMethod, 1: major, 2: minor, 3: dmi revision, 4..7: length.
-            int start = 0;
-            if (blob[0] <= 1 && blob[1] >= 2 && blob[1] <= 3)
-            {
-                uint declared = BitConverter.ToUInt32(blob, 4);
-                if ((long)declared + 8 == blob.Length) start = 8;
-            }
-
-            int i = start;
-            for (int guard = 0; guard < 512; guard++)
-            {
-                if (i + 4 > blob.Length) return false;
-                byte type = blob[i];
-                byte length = blob[i + 1];
-                if (length < 4) return false;
-
-                if (type == 1)
-                {
-                    if (length < 0x19) return false;
-                    offset = i;
-                    return true;
-                }
-                if (type == 127) return false;
-
-                int j = i + length;
-                while (j + 1 < blob.Length && !(blob[j] == 0 && blob[j + 1] == 0)) j++;
-                j += 2;
-                if (j <= i) return false;
-                i = j;
-            }
-            return false;
+            finally { CloseHandle(token); }
         }
     }
 
     // -----------------------------------------------------------------------
-    //  Program
+    //  process / module helpers
     // -----------------------------------------------------------------------
-    internal static class Program
+    internal static class Proc
     {
-        private static string _baseDir;
-        private static string _profilePath;
-        private static string _backupPath;
-        private static Options _opts;
-
-        private static readonly Regex IdentityFileRegex = new Regex(
-            @"device|hwid|machine|uuid|fingerprint|trial|licen[cs]e|activation|identif",
-            RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-        private static readonly string[][] Vendors = new string[][]
+        public static uint FindPid(string exeName)
         {
-            new string[] { "ASUSTeK COMPUTER INC.", "ROG STRIX B650E-F GAMING WIFI", "ASUSTeK COMPUTER INC.", "American Megatrends Inc.", "ASUS" },
-            new string[] { "Micro-Star International Co., Ltd.", "MS-7D75", "Micro-Star International Co., Ltd.", "American Megatrends Inc.", "MSI" },
-            new string[] { "Gigabyte Technology Co., Ltd.", "B650 AORUS ELITE AX", "Gigabyte Technology Co., Ltd.", "American Megatrends Inc.", "Gigabyte" },
-            new string[] { "LENOVO", "82B1", "LENOVO", "LENOVO", "Legion" },
-            new string[] { "Dell Inc.", "0K3FXN", "Dell Inc.", "Dell Inc.", "XPS" },
-            new string[] { "ASRock", "B650 PG Lightning", "ASRock", "American Megatrends Inc.", "ASRock" }
-        };
-
-        [STAThread]
-        private static int Main(string[] args)
-        {
-            _opts = ParseArgs(args);
-            Application.EnableVisualStyles();
-
-            string assemblyPath = System.Reflection.Assembly.GetExecutingAssembly().Location;
-            _baseDir = Path.GetDirectoryName(assemblyPath);
-            if (string.IsNullOrEmpty(_baseDir) || !CanWrite(_baseDir))
+            IntPtr snap = Native.CreateToolhelp32Snapshot(Native.TH32CS_SNAPPROCESS, 0);
+            if (snap == new IntPtr(-1)) return 0;
+            try
             {
-                _baseDir = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-                    "ExitLagSpoofer");
+                var entry = new Native.PROCESSENTRY32W();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.PROCESSENTRY32W));
+                if (!Native.Process32FirstW(snap, ref entry)) return 0;
+                do
+                {
+                    if (string.Equals(entry.szExeFile, exeName, StringComparison.OrdinalIgnoreCase))
+                        return entry.th32ProcessID;
+                    entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.PROCESSENTRY32W));
+                } while (Native.Process32NextW(snap, ref entry));
+                return 0;
             }
-            Directory.CreateDirectory(_baseDir);
-            _profilePath = Path.Combine(_baseDir, "profile.dat");
-            _backupPath = Path.Combine(_baseDir, "original.dat");
+            finally { Native.CloseHandle(snap); }
+        }
 
-            Banner();
-
-            if (_opts.Mode == "help") { Usage(); Pause(); return 0; }
-
-            bool needsAdmin = _opts.Mode == "apply" || _opts.Mode == "restore";
-            if (needsAdmin && !IsAdmin())
+        public static ulong ModuleBase(uint pid, string moduleName, out uint moduleSize)
+        {
+            moduleSize = 0;
+            IntPtr snap = Native.CreateToolhelp32Snapshot(
+                Native.TH32CS_SNAPMODULE | Native.TH32CS_SNAPMODULE32, pid);
+            if (snap == new IntPtr(-1)) return 0;
+            try
             {
-                Note("administrator rights required, relaunching elevated");
-                if (Elevate(_opts.RawArgs) == 0) return 0;
-                Warn("elevation was declined");
-                Pause();
-                return 3;
+                var entry = new Native.MODULEENTRY32W();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.MODULEENTRY32W));
+                if (!Native.Module32FirstW(snap, ref entry)) return 0;
+                do
+                {
+                    if (string.Equals(entry.szModule, moduleName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        moduleSize = entry.modBaseSize;
+                        return (ulong)entry.modBaseAddr.ToInt64();
+                    }
+                    entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.MODULEENTRY32W));
+                } while (Native.Module32NextW(snap, ref entry));
+                return 0;
+            }
+            finally { Native.CloseHandle(snap); }
+        }
+
+        public static List<Native.MODULEENTRY32W> Modules(uint pid)
+        {
+            var list = new List<Native.MODULEENTRY32W>();
+            IntPtr snap = Native.CreateToolhelp32Snapshot(
+                Native.TH32CS_SNAPMODULE | Native.TH32CS_SNAPMODULE32, pid);
+            if (snap == new IntPtr(-1)) return list;
+            try
+            {
+                var entry = new Native.MODULEENTRY32W();
+                entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.MODULEENTRY32W));
+                if (!Native.Module32FirstW(snap, ref entry)) return list;
+                do
+                {
+                    list.Add(entry);
+                    entry.dwSize = (uint)Marshal.SizeOf(typeof(Native.MODULEENTRY32W));
+                } while (Native.Module32NextW(snap, ref entry));
+            }
+            finally { Native.CloseHandle(snap); }
+            return list;
+        }
+
+        // SizeOfImage straight off the mapped PE header; the toolhelp base size
+        // is the on-disk image which under-reports for sections aligned in memory.
+        public static ulong ImageSize(IntPtr process, ulong moduleBase)
+        {
+            byte[] dos = Read(process, moduleBase, 64);
+            if (dos == null || ReadU16(dos, 0) != 0x5A4D) return 0;
+            uint e_lfanew = ReadU32(dos, 0x3C);
+            byte[] nt = Read(process, moduleBase + e_lfanew, 0x108);
+            if (nt == null || ReadU32(nt, 0) != 0x00004550) return 0;
+            // OptionalHeader.SizeOfImage sits at +0x38 from the optional header,
+            // which starts at +0x18 from the NT signature.
+            return ReadU32(nt, 0x18 + 0x38);
+        }
+
+        public static byte[] Read(IntPtr process, ulong address, int count)
+        {
+            var buffer = new byte[count];
+            IntPtr read;
+            if (!Native.ReadProcessMemory(process, new IntPtr((long)address), buffer,
+                                          new IntPtr(count), out read))
+                return null;
+            if (read.ToInt64() != count) return null;
+            return buffer;
+        }
+
+        public static bool Write(IntPtr process, ulong address, byte[] data)
+        {
+            IntPtr written;
+            if (!Native.WriteProcessMemory(process, new IntPtr((long)address), data,
+                                           new IntPtr(data.Length), out written))
+                return false;
+            return written.ToInt64() == data.Length;
+        }
+
+        public static ushort ReadU16(byte[] b, int o)
+        {
+            return (ushort)(b[o] | (b[o + 1] << 8));
+        }
+
+        public static uint ReadU32(byte[] b, int o)
+        {
+            return (uint)(b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24));
+        }
+
+        public static ulong ReadU64(byte[] b, int o)
+        {
+            return (ulong)ReadU32(b, o) | ((ulong)ReadU32(b, o + 4) << 32);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  signature scan
+    // -----------------------------------------------------------------------
+    internal sealed class Sig
+    {
+        public byte[] Value;
+        public bool[] IsFixed;
+
+        public static Sig Parse(string text)
+        {
+            string[] parts = text.Split(new char[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            var sig = new Sig();
+            sig.Value = new byte[parts.Length];
+            sig.IsFixed = new bool[parts.Length];
+            for (int i = 0; i < parts.Length; i++)
+            {
+                if (parts[i] == "??" || parts[i] == "?")
+                {
+                    sig.Value[i] = 0;
+                    sig.IsFixed[i] = false;
+                }
+                else
+                {
+                    sig.Value[i] = byte.Parse(parts[i], NumberStyles.HexNumber, CultureInfo.InvariantCulture);
+                    sig.IsFixed[i] = true;
+                }
+            }
+            return sig;
+        }
+
+        public int Length { get { return Value.Length; } }
+    }
+
+    internal static class Scanner
+    {
+        // Read-only page walk. Skips uncommitted and guarded regions instead of
+        // faulting the whole scan on the first hole.
+        public static ulong Scan(IntPtr process, ulong start, ulong size, Sig sig)
+        {
+            ulong end = start + size;
+            ulong cursor = start;
+            byte[] buffer = null;
+
+            while (cursor < end)
+            {
+                Native.MEMORY_BASIC_INFORMATION64 info;
+                IntPtr q = Native.VirtualQueryEx(process, new IntPtr((long)cursor), out info,
+                                                 new IntPtr(Marshal.SizeOf(typeof(Native.MEMORY_BASIC_INFORMATION64))));
+                if (q == IntPtr.Zero) break;
+
+                ulong regionBase = info.BaseAddress;
+                ulong regionEnd = regionBase + info.RegionSize;
+                bool readable = info.State == Native.MEM_COMMIT
+                                && (info.Protect & (Native.PAGE_NOACCESS | Native.PAGE_GUARD)) == 0;
+
+                if (readable)
+                {
+                    ulong chunkStart = cursor > regionBase ? cursor : regionBase;
+                    ulong chunkEnd = end < regionEnd ? end : regionEnd;
+                    int chunkSize = (int)(chunkEnd - chunkStart);
+
+                    if (chunkSize > 0 && (long)chunkSize <= int.MaxValue)
+                    {
+                        buffer = Proc.Read(process, chunkStart, chunkSize);
+                        if (buffer != null && buffer.Length >= sig.Length)
+                        {
+                            int limit = buffer.Length - sig.Length;
+                            for (int i = 0; i <= limit; i++)
+                            {
+                                bool hit = true;
+                                for (int j = 0; j < sig.Length; j++)
+                                {
+                                    if (!sig.IsFixed[j]) continue;
+                                    if (buffer[i + j] != sig.Value[j]) { hit = false; break; }
+                                }
+                                if (hit) return chunkStart + (ulong)i;
+                            }
+                        }
+                    }
+                }
+
+                if (regionEnd <= cursor) break;
+                cursor = regionEnd;
+            }
+            return 0;
+        }
+
+        public static List<ulong> ScanAll(IntPtr process, ulong start, ulong size, Sig sig, int max)
+        {
+            var hits = new List<ulong>();
+            ulong end = start + size;
+            ulong cursor = start;
+
+            while (cursor < end && hits.Count < max)
+            {
+                Native.MEMORY_BASIC_INFORMATION64 info;
+                IntPtr q = Native.VirtualQueryEx(process, new IntPtr((long)cursor), out info,
+                                                 new IntPtr(Marshal.SizeOf(typeof(Native.MEMORY_BASIC_INFORMATION64))));
+                if (q == IntPtr.Zero) break;
+
+                ulong regionBase = info.BaseAddress;
+                ulong regionEnd = regionBase + info.RegionSize;
+                bool readable = info.State == Native.MEM_COMMIT
+                                && (info.Protect & (Native.PAGE_NOACCESS | Native.PAGE_GUARD)) == 0;
+
+                if (readable)
+                {
+                    ulong chunkStart = cursor > regionBase ? cursor : regionBase;
+                    ulong chunkEnd = end < regionEnd ? end : regionEnd;
+                    int chunkSize = (int)(chunkEnd - chunkStart);
+                    if (chunkSize > 0)
+                    {
+                        byte[] buffer = Proc.Read(process, chunkStart, chunkSize);
+                        if (buffer != null && buffer.Length >= sig.Length)
+                        {
+                            int limit = buffer.Length - sig.Length;
+                            for (int i = 0; i <= limit; i++)
+                            {
+                                bool hit = true;
+                                for (int j = 0; j < sig.Length; j++)
+                                {
+                                    if (!sig.IsFixed[j]) continue;
+                                    if (buffer[i + j] != sig.Value[j]) { hit = false; break; }
+                                }
+                                if (hit)
+                                {
+                                    hits.Add(chunkStart + (ulong)i);
+                                    if (hits.Count >= max) break;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (regionEnd <= cursor) break;
+                cursor = regionEnd;
+            }
+            return hits;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  shellcode buffer
+    // -----------------------------------------------------------------------
+    internal sealed class Code
+    {
+        private readonly List<byte> _bytes = new List<byte>();
+
+        public int Length { get { return _bytes.Count; } }
+
+        public void E(params byte[] chunk)
+        {
+            for (int i = 0; i < chunk.Length; i++) _bytes.Add(chunk[i]);
+        }
+
+        public void U32(uint v)
+        {
+            _bytes.Add((byte)(v & 0xFF));
+            _bytes.Add((byte)((v >> 8) & 0xFF));
+            _bytes.Add((byte)((v >> 16) & 0xFF));
+            _bytes.Add((byte)((v >> 24) & 0xFF));
+        }
+
+        public void U64(ulong v)
+        {
+            for (int i = 0; i < 8; i++) _bytes.Add((byte)((v >> (i * 8)) & 0xFF));
+        }
+
+        public void Set8(int position, byte v) { _bytes[position] = v; }
+
+        public void Set32(int position, int v)
+        {
+            for (int i = 0; i < 4; i++) _bytes[position + i] = (byte)((v >> (i * 8)) & 0xFF);
+        }
+
+        // rel32 from the byte after an opcode that ends at tailPosition.
+        public void FixRel32(int opcodePosition)
+        {
+            int delta = opcodePosition - (Length + 4);
+            U32(0);
+            Set32(Length - 4, delta);
+        }
+
+        public byte[] ToArray() { return _bytes.ToArray(); }
+    }
+
+    // -----------------------------------------------------------------------
+    //  shellcodes
+    // -----------------------------------------------------------------------
+    internal static class Payload
+    {
+        private const ulong Gamma = 0x9E3779B97F4A7C15UL;
+        private const ulong Mul1 = 0xBF58476D1CE4E5B9UL;
+        private const ulong Mul2 = 0x94D049BB133111EBUL;
+
+        // SplitMix64 finishing on the state in r10, result in rax/rcx.
+        private static void SplitMix(Code c)
+        {
+            c.E(0x48, 0xBA); c.U64(Gamma);      // mov rdx, gamma
+            c.E(0x49, 0x01, 0xD2);              // add r10, rdx
+            c.E(0x4C, 0x89, 0xD0);              // mov rax, r10
+            c.E(0x48, 0x89, 0xC2);              // mov rdx, rax
+            c.E(0x48, 0xC1, 0xEA, 0x1E);        // shr rdx, 30
+            c.E(0x48, 0x31, 0xD0);              // xor rax, rdx
+            c.E(0x48, 0xBA); c.U64(Mul1);       // mov rdx, mul1
+            c.E(0x48, 0x0F, 0xAF, 0xC2);        // imul rax, rdx
+            c.E(0x48, 0x89, 0xC2);
+            c.E(0x48, 0xC1, 0xEA, 0x1B);        // shr rdx, 27
+            c.E(0x48, 0x31, 0xD0);
+            c.E(0x48, 0xBA); c.U64(Mul2);
+            c.E(0x48, 0x0F, 0xAF, 0xC2);
+            c.E(0x48, 0x89, 0xC2);
+            c.E(0x48, 0xC1, 0xEA, 0x1F);        // shr rdx, 31
+            c.E(0x48, 0x31, 0xD0);
+        }
+
+        // Clip a length so a malformed std::wstring header cannot run off.
+        // Expects the length in the register named by lenReg already.
+        private static void ClipWideLength(Code c)
+        {
+            c.E(0x49, 0x83, 0xF8, 0x3F);        // cmp r8, 0x3F
+            c.E(0x76, 0x07);                    // jbe +7
+            c.E(0x49, 0xC7, 0xC0, 0x3F, 0x00, 0x00, 0x00);
+        }
+
+        // Pick the buffer for an msvc std::wstring at r11: inline when the
+        // capacity is below 8 wchars, heap pointer otherwise.
+        private static void ResolveWideBuffer(Code c)
+        {
+            c.E(0x49, 0x83, 0x7B, 0x18, 0x10);  // cmp qword [r11+0x18], 0x10
+            c.E(0x73, 0x05);                    // jae heap
+            c.E(0x49, 0x8B, 0xC3);              // mov rax, r11
+            c.E(0xEB, 0x03);                    // jmp done
+            c.E(0x49, 0x8B, 0x03);              // mov rax, [r11]
+        }
+
+        // -------------------------------------------------------------------
+        //  StartOptions wide strings (device_id / product_name / MACAddress)
+        //  Three adjacent std::wstring fields, stride 0x20, base in rbx.
+        // -------------------------------------------------------------------
+        public static byte[] StartOptionsHook(byte[] stolen, ulong iatSlot,
+                                              ulong returnAddress, ulong counterSlot)
+        {
+            var c = new Code();
+
+            c.E(0x50); c.E(0x53); c.E(0x51); c.E(0x52); c.E(0x55);
+            c.E(0x41, 0x52); c.E(0x41, 0x53); c.E(0x41, 0x54);
+            c.E(0x41, 0x55); c.E(0x41, 0x56);
+
+            // seed = (rdtsc ^ peb ^ rsp ^ atomic counter) + gamma
+            c.E(0x0F, 0x31);                            // rdtsc
+            c.E(0x48, 0xC1, 0xE2, 0x20);                // shl rdx, 32
+            c.E(0x48, 0x09, 0xD0);                      // or rax, rdx
+            c.E(0x65, 0x48, 0x8B, 0x0C, 0x25, 0x60, 0x00, 0x00, 0x00);  // mov rcx, gs:[0x60]
+            c.E(0x48, 0x31, 0xC8);                      // xor rax, rcx
+            c.E(0x48, 0x31, 0xE0);                      // xor rax, rsp
+            c.E(0xB9, 0x01, 0x00, 0x00, 0x00);          // mov ecx, 1
+            c.E(0x48, 0xBA); c.U64(counterSlot);        // mov rdx, counterSlot
+            c.E(0xF0, 0x48, 0x0F, 0xC1, 0x0A);          // lock xadd [rdx], rcx
+            c.E(0x48, 0x31, 0xC8);                      // xor rax, rcx
+            c.E(0x48, 0xBA); c.U64(Gamma);
+            c.E(0x48, 0x01, 0xD0);                      // add rax, rdx
+            c.E(0x49, 0x89, 0xC2);                      // mov r10, rax
+
+            c.E(0x49, 0x89, 0xDB);                      // mov r11, rbx
+            c.E(0x41, 0xBC, 0x03, 0x00, 0x00, 0x00);    // mov r12d, 3
+
+            int outer = c.Length;
+
+            c.E(0x49, 0x8B, 0x4B, 0x18);                // mov rcx, [r11+0x18]
+            c.E(0x48, 0x83, 0xF9, 0x3F);                // cmp rcx, 0x3F
+            c.E(0x76, 0x05);                            // jbe +5
+            c.E(0xB9, 0x3F, 0x00, 0x00, 0x00);          // mov ecx, 0x3F
+
+            c.E(0x48, 0x83, 0xF9, 0x08);                // cmp rcx, 8
+            c.E(0x72, 0x05);                            // jb inline
+            c.E(0x4D, 0x8B, 0x33);                      // mov r14, [r11]
+            c.E(0xEB, 0x03);                            // jmp +3
+            c.E(0x4D, 0x89, 0xDE);                      // mov r14, r11
+            c.E(0x49, 0x89, 0xCD);                      // mov r13, rcx
+            c.E(0x4D, 0x85, 0xED);                      // test r13, r13
+
+            // rel32: the field body is wider than a rel8 can reach.
+            int jzSkip = c.Length;
+            c.E(0x0F, 0x84);
+            c.U32(0);
+
+            c.E(0x31, 0xED);                            // xor ebp, ebp
+
+            int hexLoop = c.Length;
+
+            c.E(0x85, 0xED);                            // test ebp, ebp
+            int jnzHave = c.Length;
+            c.E(0x75, 0x00);
+
+            SplitMix(c);
+            c.E(0x48, 0x89, 0xC3);                      // mov rbx, rax
+            c.E(0xBD, 0x10, 0x00, 0x00, 0x00);          // mov ebp, 16
+
+            int haveNibble = c.Length;
+            c.Set8(jnzHave + 1, (byte)(sbyte)(haveNibble - (jnzHave + 2)));
+
+            c.E(0x89, 0xD8);                            // mov eax, ebx
+            c.E(0x83, 0xE0, 0x0F);                      // and eax, 0xF
+            c.E(0x3C, 0x0A);                            // cmp al, 10
+            int jbDigit = c.Length;
+            c.E(0x72, 0x00);                            // jb digit
+            c.E(0x04, 0x57);                            // add al, 'a'-10
+            int jmpWrite = c.Length;
+            c.E(0xEB, 0x00);
+            int digit = c.Length;
+            c.E(0x04, 0x30);                            // add al, '0'
+            int writeChar = c.Length;
+            c.Set8(jbDigit + 1, (byte)(sbyte)(digit - (jbDigit + 2)));
+            c.Set8(jmpWrite + 1, (byte)(sbyte)(writeChar - (jmpWrite + 2)));
+
+            c.E(0x66, 0x41, 0x89, 0x06);                // mov [r14], ax
+            c.E(0x49, 0x83, 0xC6, 0x02);                // add r14, 2
+            c.E(0x48, 0xC1, 0xEB, 0x04);                // shr rbx, 4
+            c.E(0xFF, 0xCD);                            // dec ebp
+            c.E(0x49, 0xFF, 0xCD);                      // dec r13
+            c.E(0x4D, 0x85, 0xED);                      // test r13, r13
+            c.E(0x0F, 0x85);
+            c.FixRel32(hexLoop);
+
+            c.E(0x66, 0x41, 0xC7, 0x06, 0x00, 0x00);    // mov word [r14], 0
+            c.E(0x49, 0x89, 0x4B, 0x10);                // mov [r11+0x10], rcx
+            int jmpAfter = c.Length;
+            c.E(0xEB, 0x00);
+
+            int skipField = c.Length;
+            c.Set32(jzSkip + 2, skipField - (jzSkip + 6));
+            // Empty field: only zero the size. Touching [r14] here would write
+            // through a buffer pointer that belongs to the previous field.
+            c.E(0x49, 0xC7, 0x43, 0x10, 0x00, 0x00, 0x00, 0x00);
+
+            int afterField = c.Length;
+            c.Set8(jmpAfter + 1, (byte)(sbyte)(afterField - (jmpAfter + 2)));
+
+            c.E(0x49, 0x83, 0xC3, 0x20);                // add r11, 0x20
+            c.E(0x41, 0xFF, 0xCC);                      // dec r12d
+            c.E(0x0F, 0x85);
+            c.FixRel32(outer);
+
+            c.E(0x41, 0x5E); c.E(0x41, 0x5D); c.E(0x41, 0x5C);
+            c.E(0x41, 0x5B); c.E(0x41, 0x5A); c.E(0x5D);
+            c.E(0x5A); c.E(0x59); c.E(0x5B); c.E(0x58);
+
+            for (int i = 0; i < stolen.Length; i++) c.E(stolen[i]);
+
+            c.E(0x48, 0xB8); c.U64(iatSlot);            // mov rax, iat slot
+            c.E(0xFF, 0x10);                            // call [rax]
+
+            c.E(0xFF, 0x25, 0x00, 0x00, 0x00, 0x00);
+            c.U64(returnAddress);
+
+            return c.ToArray();
+        }
+
+        // -------------------------------------------------------------------
+        //  API::start / API::login_again
+        //  Seven std::string hwid-ish fields hanging off r8+0x88, stride 0x20.
+        // -------------------------------------------------------------------
+        public static byte[] ProtobufHook(byte[] stolen, ulong returnAddress, ulong seedSlot)
+        {
+            var c = new Code();
+            int field;
+
+            c.E(0x51);                                  // push rcx
+            c.E(0x52);                                  // push rdx
+            c.E(0x41, 0x50);                            // push r8
+
+            c.E(0x4D, 0x8B, 0xD8);                      // mov r11, r8
+            c.E(0x49, 0x81, 0xC3, 0x88, 0x00, 0x00, 0x00);  // add r11, 0x88
+
+            c.E(0x48, 0xB8); c.U64(seedSlot);           // mov rax, seedSlot
+            c.E(0x4C, 0x8B, 0x10);                      // mov r10, [rax]
+            c.E(0x4D, 0x85, 0xD2);                      // test r10, r10
+            int jnzSeeded = c.Length;
+            c.E(0x75, 0x00);
+
+            c.E(0x50);                                  // push rax
+            c.E(0x0F, 0x31);                            // rdtsc
+            c.E(0x48, 0xC1, 0xE2, 0x20);
+            c.E(0x48, 0x09, 0xD0);
+            c.E(0x48, 0x0D, 0x01, 0x00, 0x00, 0x00);    // or rax, 1
+            c.E(0x49, 0x89, 0xC2);                      // mov r10, rax
+            c.E(0x58);                                  // pop rax
+            c.E(0x4C, 0x89, 0x10);                      // mov [rax], r10
+
+            int seeded = c.Length;
+            c.Set8(jnzSeeded + 1, (byte)(sbyte)(seeded - (jnzSeeded + 2)));
+
+            for (field = 0; field < 7; field++)
+            {
+                if (field > 0) c.E(0x49, 0x83, 0xC3, 0x20);   // add r11, 0x20
+
+                c.E(0x4D, 0x8B, 0x43, 0x10);                  // mov r8, [r11+0x10]
+                c.E(0x4D, 0x85, 0xC0);                        // test r8, r8
+                int jzSkip = c.Length;
+                c.E(0x0F, 0x84, 0x00, 0x00, 0x00, 0x00);
+
+                ClipWideLength(c);
+                ResolveWideBuffer(c);
+
+                int loop = c.Length;
+
+                SplitMix(c);
+
+                c.E(0x41, 0x89, 0xC9);                        // mov r9d, ecx
+                c.E(0x41, 0x83, 0xE1, 0x0F);                  // and r9d, 0xF
+                c.E(0x41, 0x83, 0xF9, 0x0A);                  // cmp r9d, 10
+                c.E(0x72, 0x06);                              // jb digit
+                c.E(0x41, 0x83, 0xC1, 0x57);                  // add r9d, 'a'-10
+                c.E(0xEB, 0x04);
+                c.E(0x41, 0x83, 0xC1, 0x30);                  // add r9d, '0'
+                c.E(0x44, 0x88, 0x08);                        // mov [rax], r9b
+                c.E(0x48, 0xFF, 0xC0);                        // inc rax
+                c.E(0x49, 0xFF, 0xC8);                        // dec r8
+
+                int loopDelta = loop - (c.Length + 2);
+                if (loopDelta < -128)
+                {
+                    int big = loop - (c.Length + 6);
+                    c.E(0x0F, 0x85);
+                    c.U32(0);
+                    c.Set32(c.Length - 4, big);
+                }
+                else
+                {
+                    c.E(0x75, (byte)(sbyte)loopDelta);
+                }
+
+                int skip = c.Length;
+                int skipDistance = skip - (jzSkip + 6);
+                c.Set32(jzSkip + 2, skipDistance);
+            }
+
+            c.E(0x41, 0x58);                            // pop r8
+            c.E(0x5A);                                  // pop rdx
+            c.E(0x59);                                  // pop rcx
+
+            for (int i = 0; i < stolen.Length; i++) c.E(stolen[i]);
+
+            c.E(0xFF, 0x25, 0x00, 0x00, 0x00, 0x00);
+            c.U64(returnAddress);
+
+            return c.ToArray();
+        }
+
+        // -------------------------------------------------------------------
+        //  API::get_user_hwid
+        //  Returns a std::wstring* sitting at this+0x50.
+        // -------------------------------------------------------------------
+        public static byte[] GetterHook(ulong seedSlot)
+        {
+            var c = new Code();
+
+            c.E(0x48, 0x8D, 0x41, 0x50);                // lea rax, [rcx+0x50]
+
+            c.E(0x50); c.E(0x51); c.E(0x52);
+            c.E(0x41, 0x50); c.E(0x41, 0x51);
+            c.E(0x41, 0x52); c.E(0x41, 0x53);
+
+            c.E(0x49, 0x89, 0xC3);                      // mov r11, rax
+
+            c.E(0x48, 0xB8); c.U64(seedSlot);
+            c.E(0x4C, 0x8B, 0x10);
+            c.E(0x4D, 0x85, 0xD2);
+            int jnzSeeded = c.Length;
+            c.E(0x75, 0x00);
+
+            c.E(0x50);
+            c.E(0x0F, 0x31);
+            c.E(0x48, 0xC1, 0xE2, 0x20);
+            c.E(0x48, 0x09, 0xD0);
+            c.E(0x48, 0x0D, 0x01, 0x00, 0x00, 0x00);
+            c.E(0x49, 0x89, 0xC2);
+            c.E(0x58);
+            c.E(0x4C, 0x89, 0x10);
+
+            int seeded = c.Length;
+            c.Set8(jnzSeeded + 1, (byte)(sbyte)(seeded - (jnzSeeded + 2)));
+
+            c.E(0x4D, 0x8B, 0x43, 0x10);                // mov r8, [r11+0x10]
+            c.E(0x4D, 0x85, 0xC0);                      // test r8, r8
+            int jzSkip = c.Length;
+            c.E(0x0F, 0x84, 0x00, 0x00, 0x00, 0x00);
+
+            ClipWideLength(c);
+            ResolveWideBuffer(c);
+
+            int loop = c.Length;
+
+            SplitMix(c);
+
+            c.E(0x41, 0x89, 0xC9);
+            c.E(0x41, 0x83, 0xE1, 0x0F);
+            c.E(0x41, 0x83, 0xF9, 0x0A);
+            c.E(0x72, 0x06);
+            c.E(0x41, 0x83, 0xC1, 0x57);
+            c.E(0xEB, 0x04);
+            c.E(0x41, 0x83, 0xC1, 0x30);
+            c.E(0x44, 0x88, 0x08);
+            c.E(0x48, 0xFF, 0xC0);
+            c.E(0x49, 0xFF, 0xC8);
+
+            int loopDelta = loop - (c.Length + 2);
+            if (loopDelta < -128)
+            {
+                int big = loop - (c.Length + 6);
+                c.E(0x0F, 0x85);
+                c.U32(0);
+                c.Set32(c.Length - 4, big);
+            }
+            else
+            {
+                c.E(0x75, (byte)(sbyte)loopDelta);
+            }
+
+            int skip = c.Length;
+            c.Set32(jzSkip + 2, skip - (jzSkip + 6));
+
+            c.E(0x41, 0x5B); c.E(0x41, 0x5A); c.E(0x41, 0x59);
+            c.E(0x41, 0x58); c.E(0x5A); c.E(0x59); c.E(0x58);
+            c.E(0xC3);
+
+            return c.ToArray();
+        }
+
+        // -------------------------------------------------------------------
+        //  GetAdaptersAddresses wrapper: scramble the MAC of every adapter
+        //  in the returned list before the caller sees it.
+        // -------------------------------------------------------------------
+        public static byte[] AdapterHook(ulong realFunction)
+        {
+            var c = new Code();
+
+            c.E(0x53);                                  // push rbx
+            c.E(0x56);                                  // push rsi
+            c.E(0x48, 0x83, 0xEC, 0x28);                // sub rsp, 0x28
+
+            c.E(0x49, 0x8B, 0xF1);                      // mov rsi, r9  (pAddresses)
+            c.E(0x48, 0x8B, 0x44, 0x24, 0x60);          // mov rax, [rsp+0x60] (size out)
+            c.E(0x48, 0x89, 0x44, 0x24, 0x20);          // mov [rsp+0x20], rax
+
+            c.E(0x48, 0xB8); c.U64(realFunction);
+            c.E(0xFF, 0xD0);                            // call rax
+
+            c.E(0x89, 0xC3);                            // mov ebx, eax
+            c.E(0x85, 0xC0);                            // test eax, eax
+            c.E(0x0F, 0x85);
+            int doneEarly = c.Length;                   // rel32 field position
+            c.E(0x00, 0x00, 0x00, 0x00);
+
+            c.E(0x48, 0x8B, 0xCE);                      // mov rcx, rsi
+
+            int walk = c.Length;
+
+            c.E(0x48, 0x85, 0xC9);                      // test rcx, rcx
+            c.E(0x0F, 0x84);
+            int doneJump = c.Length;                    // rel32 field position
+            c.E(0x00, 0x00, 0x00, 0x00);
+
+            c.E(0x49, 0x89, 0xCB);                      // mov r11, rcx
+            c.E(0x83, 0x79, 0x58, 0x06);                // cmp dword [rcx+0x58], 6
+            int jbNext = c.Length;
+            c.E(0x72, 0x00);
+
+            c.E(0x0F, 0x31);                            // rdtsc
+            c.E(0x33, 0xC2);                            // xor eax, edx
+            c.E(0x0D, 0x01, 0x00, 0x00, 0x00);          // or eax, 1
+            c.E(0x44, 0x8B, 0xD0);                      // mov r10d, eax
+            c.E(0x4C, 0x8D, 0x41, 0x50);                // lea r8, [rcx+0x50]
+            c.E(0x41, 0xB9, 0x06, 0x00, 0x00, 0x00);    // mov r9d, 6
+
+            int macLoop = c.Length;
+
+            c.E(0x45, 0x69, 0xD2, 0x6D, 0x4E, 0xC6, 0x41);  // imul r10d, r10d, 0x41C64E6D
+            c.E(0x41, 0x81, 0xC2, 0x39, 0x30, 0x00, 0x00);  // add r10d, 0x3039
+            c.E(0x41, 0x8B, 0xC2);                          // mov eax, r10d
+            c.E(0xC1, 0xE8, 0x10);                          // shr eax, 16
+            c.E(0x41, 0x88, 0x00);                          // mov [r8], al
+            c.E(0x49, 0xFF, 0xC0);                          // inc r8
+            c.E(0x41, 0xFF, 0xC9);                          // dec r9d
+            c.E(0x75, (byte)(sbyte)(macLoop - (c.Length + 2)));
+
+            c.E(0x80, 0x61, 0x50, 0xFE);                // and byte [rcx+0x50], 0xFE
+            c.E(0x80, 0x49, 0x50, 0x02);                // or  byte [rcx+0x50], 0x02
+
+            int next = c.Length;
+            c.Set8(jbNext + 1, (byte)(sbyte)(next - (jbNext + 2)));
+
+            c.E(0x49, 0x8B, 0x4B, 0x08);                // mov rcx, [r11+8]
+            int walkDelta = walk - (c.Length + 5);
+            c.E(0xE9);
+            c.U32(0);
+            c.Set32(c.Length - 4, walkDelta);
+
+            int done = c.Length;
+            c.Set32(doneEarly, done - (doneEarly + 4));
+            c.Set32(doneJump, done - (doneJump + 4));
+
+            c.E(0x89, 0xD8);                            // mov eax, ebx
+            c.E(0x48, 0x83, 0xC4, 0x28);                // add rsp, 0x28
+            c.E(0x5E);                                  // pop rsi
+            c.E(0x5B);                                  // pop rbx
+            c.E(0xC3);                                  // ret
+
+            return c.ToArray();
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  PE import walk on a remote module
+    // -----------------------------------------------------------------------
+    internal static class Imports
+    {
+        public static ulong FindSlot(IntPtr process, ulong moduleBase,
+                                     string targetDll, string targetFunction)
+        {
+            byte[] dos = Proc.Read(process, moduleBase, 64);
+            if (dos == null || Proc.ReadU16(dos, 0) != 0x5A4D) return 0;
+
+            uint e_lfanew = Proc.ReadU32(dos, 0x3C);
+            byte[] nt = Proc.Read(process, moduleBase + e_lfanew, 0x108 + 16 * 8);
+            if (nt == null || Proc.ReadU32(nt, 0) != 0x00004550) return 0;
+
+            // DataDirectory starts at optional header + 0x70 on PE32+.
+            uint importRva = Proc.ReadU32(nt, 0x18 + 0x70 + 8 * 1);
+            uint importSize = Proc.ReadU32(nt, 0x18 + 0x70 + 8 * 1 + 4);
+            if (importRva == 0 || importSize == 0) return 0;
+
+            ulong descriptor = moduleBase + importRva;
+            for (int guard = 0; guard < 256; guard++)
+            {
+                byte[] desc = Proc.Read(process, descriptor, 20);
+                if (desc == null) break;
+                if (Proc.ReadU32(desc, 12) == 0 && Proc.ReadU32(desc, 0) == 0) break;
+
+                uint nameRva = Proc.ReadU32(desc, 12);
+                uint originalFirstThunk = Proc.ReadU32(desc, 0);
+                uint firstThunk = Proc.ReadU32(desc, 16);
+                if (nameRva == 0) break;
+
+                byte[] nameBytes = Proc.Read(process, moduleBase + nameRva, 256);
+                if (nameBytes == null) break;
+                string dll = CString(nameBytes);
+                if (dll.Length == 0) break;
+
+                if (string.Equals(dll, targetDll, StringComparison.OrdinalIgnoreCase))
+                {
+                    for (int index = 0; index < 4096; index++)
+                    {
+                        byte[] thunk = Proc.Read(process, moduleBase + originalFirstThunk + (ulong)(index * 8), 8);
+                        if (thunk == null) break;
+                        ulong value = Proc.ReadU64(thunk, 0);
+                        if (value == 0) break;
+                        if ((value & 0x8000000000000000UL) != 0) continue;   // by ordinal
+
+                        byte[] funcBytes = Proc.Read(process, moduleBase + (value & 0x7FFFFFFF) + 2, 256);
+                        if (funcBytes == null) continue;
+                        string func = CString(funcBytes);
+                        if (string.Equals(func, targetFunction, StringComparison.Ordinal))
+                            return moduleBase + firstThunk + (ulong)(index * 8);
+                    }
+                    return 0;
+                }
+
+                descriptor += 20;
+            }
+            return 0;
+        }
+
+        private static string CString(byte[] buffer)
+        {
+            int length = 0;
+            while (length < buffer.Length && buffer[length] != 0) length++;
+            return Encoding.ASCII.GetString(buffer, 0, length);
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  patcher
+    // -----------------------------------------------------------------------
+    internal sealed class Report
+    {
+        public bool StartOptions;
+        public bool Adapters;
+        public bool AdaptersQt;
+        public bool Concurrency;
+        public int ProtocolHooks;
+        public uint ConcurrencyValue;
+    }
+
+    internal static class Patcher
+    {
+        public const string ExitLagExe = "ExitLag.exe";
+        public const string LibModule = "libexitlag.dll";
+
+        public static Report Run(IntPtr process, uint pid, Options options)
+        {
+            var report = new Report();
+
+            Log.Step("Resolving modules");
+            uint exeSizeOnDisk;
+            ulong exeBase = Proc.ModuleBase(pid, ExitLagExe, out exeSizeOnDisk);
+            if (exeBase == 0)
+            {
+                Log.Fail("ExitLag.exe is not mapped in this process.");
+                return report;
+            }
+            ulong exeSize = Proc.ImageSize(process, exeBase);
+            if (exeSize == 0) exeSize = exeSizeOnDisk;
+            if (exeSize == 0) exeSize = 0x08000000;
+            Log.Hex("ExitLag.exe base", exeBase);
+            Log.Hex("ExitLag.exe size", exeSize);
+
+            Log.Step("Allocating trampoline");
+            IntPtr trampoline = Native.VirtualAllocEx(process, IntPtr.Zero, new IntPtr(0x4000),
+                Native.MEM_COMMIT | Native.MEM_RESERVE, Native.PAGE_EXECUTE_READWRITE);
+            if (trampoline == IntPtr.Zero)
+            {
+                Log.Fail("VirtualAllocEx failed: " + Marshal.GetLastWin32Error());
+                return report;
+            }
+            ulong trampolineBase = (ulong)trampoline.ToInt64();
+            Log.Hex("trampoline", trampolineBase);
+
+            // +0 counter for the StartOptions hook, +8 shared per-launch seed.
+            ulong counterSlot = trampolineBase;
+            ulong seedSlot = trampolineBase + 8;
+            int offset = 16;
+
+            var seedBytes = new byte[8];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(seedBytes);
+            ulong seed = BitConverter.ToUInt64(seedBytes, 0) | 1;
+            if (!Proc.Write(process, seedSlot, BitConverter.GetBytes(seed)))
+            {
+                Log.Fail("Failed to seed the trampoline.");
+                Native.VirtualFreeEx(process, trampoline, IntPtr.Zero, Native.MEM_RELEASE);
+                return report;
             }
 
             try
             {
-                if (_opts.Mode == "show") { ShowProfile(); return 0; }
-                if (_opts.Mode == "verify") { Verify(); return 0; }
-                if (_opts.Mode == "restore") { Restore(); Pause(); return 0; }
-                return Apply();
+                report.StartOptions = InstallStartOptionsHook(process, exeBase, exeSize,
+                    trampolineBase, ref offset, counterSlot);
+                report.Adapters = InstallAdapterHook(process, exeBase, "ExitLag.exe",
+                    trampolineBase, ref offset);
+                if (!report.Adapters)
+                {
+                    report.Adapters = InstallAdapterHook(process, exeBase, "exitlag.exe",
+                        trampolineBase, ref offset);
+                }
+
+                uint qtSize;
+                ulong qtBase = Proc.ModuleBase(pid, "Qt6Network.dll", out qtSize);
+                if (qtBase != 0)
+                {
+                    report.AdaptersQt = InstallAdapterHook(process, qtBase, "IPHLPAPI.DLL",
+                        trampolineBase, ref offset)
+                        || InstallAdapterHook(process, qtBase, "iphlpapi.dll",
+                        trampolineBase, ref offset);
+                }
+
+                report.Concurrency = InstallConcurrencyPatch(process, exeBase, out report.ConcurrencyValue);
+                report.ProtocolHooks = InstallProtocolHooks(process, pid, trampolineBase,
+                    ref offset, seedSlot, options);
+            }
+            finally
+            {
+                // The trampoline has to stay mapped: hooked code jumps into it for
+                // the whole life of the process.
+            }
+
+            return report;
+        }
+
+        // -------------------------------------------------------------------
+
+        private static bool InstallStartOptionsHook(IntPtr process, ulong moduleBase,
+            ulong moduleSize, ulong trampolineBase, ref int offset, ulong counterSlot)
+        {
+            Log.Step("Inline hook: StartOptions id strings");
+
+            string[] patterns = new string[]
+            {
+                "48 8B D3 48 8D 4D 27 FF 15 ?? ?? ?? ?? 90 48 8B D0 48 8D 4D CF FF 15 ?? ?? ?? ?? 90",
+                "48 8B D3 48 8D 4D ?? FF 15 ?? ?? ?? ?? 90",
+                "48 8B D3 48 8D ?? ?? FF 15 ?? ?? ?? ?? 90"
+            };
+
+            ulong site = 0;
+            int matched = -1;
+            for (int i = 0; i < patterns.Length; i++)
+            {
+                site = Scanner.Scan(process, moduleBase, moduleSize, Sig.Parse(patterns[i]));
+                if (site != 0) { matched = i; break; }
+                Log.Dbgr(string.Format("pattern P{0} no match", i));
+            }
+
+            if (site == 0)
+            {
+                Log.Warn("No StartOptions call site matched - binary moved.");
+                Log.Info("Run -verify to dump the current call-site list, or -dump for IDA.");
+                return false;
+            }
+
+            Log.Ok(string.Format("pattern P{0} matched at 0x{1:X}", matched, site));
+            Log.Hex("site RVA", site - moduleBase);
+
+            const int stolenLength = 7;
+            byte[] stolen = Proc.Read(process, site, stolenLength);
+            if (stolen == null)
+            {
+                Log.Fail("Failed to read the hook site.");
+                return false;
+            }
+
+            byte[] displacement = Proc.Read(process, site + 9, 4);
+            if (displacement == null)
+            {
+                Log.Fail("Failed to read the fromStdWString displacement.");
+                return false;
+            }
+            int disp = (int)Proc.ReadU32(displacement, 0);
+            ulong iatSlot = site + 13 + (ulong)(long)disp;
+            ulong returnAddress = site + 14;      // pattern keeps a 0x90 at +13
+            Log.Hex("fromStdWString slot", iatSlot);
+
+            byte[] code = Payload.StartOptionsHook(stolen, iatSlot, returnAddress, counterSlot);
+            ulong codeAddress = trampolineBase + (ulong)offset;
+            if (!Proc.Write(process, codeAddress, code))
+            {
+                Log.Fail("Failed to write the hook body.");
+                return false;
+            }
+            offset += code.Length;
+            offset = (offset + 15) & ~15;
+
+            return HookJump(process, site, codeAddress, 14);
+        }
+
+        private static bool InstallAdapterHook(IntPtr process, ulong moduleBase,
+            string dllName, ulong trampolineBase, ref int offset)
+        {
+            Log.Step("IAT hook: GetAdaptersAddresses in " + dllName + " imports");
+
+            ulong slot = Imports.FindSlot(process, moduleBase, dllName, "GetAdaptersAddresses");
+            if (slot == 0)
+            {
+                Log.Dbgr("no such import in " + dllName);
+                return false;
+            }
+            Log.Hex("IAT slot", slot);
+
+            byte[] current = Proc.Read(process, slot, 8);
+            if (current == null) { Log.Fail("Failed to read the IAT slot."); return false; }
+            ulong realFunction = Proc.ReadU64(current, 0);
+            Log.Hex("real function", realFunction);
+
+            byte[] code = Payload.AdapterHook(realFunction);
+            ulong codeAddress = trampolineBase + (ulong)offset;
+            if (!Proc.Write(process, codeAddress, code))
+            {
+                Log.Fail("Failed to write the adapter wrapper.");
+                return false;
+            }
+            offset += code.Length;
+            offset = (offset + 15) & ~15;
+            Log.Hex("wrapper", codeAddress);
+
+            uint old;
+            if (!Native.VirtualProtectEx(process, new IntPtr((long)slot), new IntPtr(8),
+                Native.PAGE_READWRITE, out old))
+            {
+                Log.Fail("VirtualProtectEx failed on the IAT slot.");
+                return false;
+            }
+
+            bool ok = Proc.Write(process, slot, BitConverter.GetBytes(codeAddress));
+            uint ignored;
+            Native.VirtualProtectEx(process, new IntPtr((long)slot), new IntPtr(8), old, out ignored);
+
+            if (ok) Log.Ok("adapter MAC spoof armed");
+            else Log.Fail("Failed to patch the IAT slot.");
+            return ok;
+        }
+
+        private static bool InstallConcurrencyPatch(IntPtr process, ulong moduleBase, out uint value)
+        {
+            value = 0;
+            Log.Step("Patch: hardware concurrency");
+
+            ulong slot = Imports.FindSlot(process, moduleBase, "MSVCP140.dll", "_Thrd_hardware_concurrency");
+            if (slot == 0)
+                slot = Imports.FindSlot(process, moduleBase, "msvcp140.dll", "_Thrd_hardware_concurrency");
+            if (slot == 0)
+            {
+                Log.Warn("_Thrd_hardware_concurrency not imported - skipped.");
+                return false;
+            }
+
+            byte[] current = Proc.Read(process, slot, 8);
+            if (current == null) { Log.Warn("IAT read failed."); return false; }
+            ulong target = Proc.ReadU64(current, 0);
+            if (target == 0) { Log.Warn("IAT slot is empty."); return false; }
+
+            uint[] plausible = new uint[] { 4, 6, 8, 12, 16 };
+            var pick = new byte[4];
+            using (var rng = RandomNumberGenerator.Create()) rng.GetBytes(pick);
+            value = plausible[BitConverter.ToUInt32(pick, 0) % (uint)plausible.Length];
+
+            byte[] stub = new byte[] { 0xB8, 0, 0, 0, 0, 0xC3 };   // mov eax, n ; ret
+            Array.Copy(BitConverter.GetBytes(value), 0, stub, 1, 4);
+
+            uint old;
+            if (!Native.VirtualProtectEx(process, new IntPtr((long)target), new IntPtr(stub.Length),
+                Native.PAGE_EXECUTE_READWRITE, out old))
+            {
+                Log.Warn("VirtualProtectEx failed for the concurrency stub.");
+                return false;
+            }
+
+            bool ok = Proc.Write(process, target, stub);
+            uint ignored;
+            Native.VirtualProtectEx(process, new IntPtr((long)target), new IntPtr(stub.Length), old, out ignored);
+
+            if (ok)
+            {
+                Native.FlushInstructionCache(process, new IntPtr((long)target), new IntPtr(stub.Length));
+                Log.Ok("concurrency reports " + value + " threads");
+            }
+            else Log.Warn("Failed to patch the concurrency stub.");
+            return ok;
+        }
+
+        private static int InstallProtocolHooks(IntPtr process, uint pid, ulong trampolineBase,
+            ref int offset, ulong seedSlot, Options options)
+        {
+            Log.Step("Inline hooks: libexitlag identity entry points");
+
+            ulong libBase = 0;
+            for (int attempt = 0; attempt < 30; attempt++)
+            {
+                uint libSize;
+                libBase = Proc.ModuleBase(pid, LibModule, out libSize);
+                if (libBase != 0) break;
+                if (attempt == 0) Log.Info("waiting for libexitlag.dll to load...");
+                System.Threading.Thread.Sleep(500);
+            }
+
+            if (libBase == 0)
+            {
+                Log.Warn("libexitlag.dll never loaded - identity patch skipped.");
+                return 0;
+            }
+            Log.Hex("libexitlag base", libBase);
+
+            ulong libImage = Proc.ImageSize(process, libBase);
+            if (libImage == 0) libImage = 0x04000000;
+
+            byte[] expectedPrologue = new byte[]
+            {
+                0x48, 0x89, 0x5C, 0x24, 0x08,
+                0x48, 0x89, 0x6C, 0x24, 0x18,
+                0x48, 0x89, 0x74, 0x24, 0x20
+            };
+
+            var names = new string[] { "API::start", "API::login_again" };
+            var rvas = new ulong[] { options.RvaStart, options.RvaLogin };
+            int installed = 0;
+
+            for (int i = 0; i < names.Length; i++)
+            {
+                ulong site = libBase + rvas[i];
+                Log.Hex(names[i] + " @", site);
+
+                byte[] prologue = Proc.Read(process, site, 20);
+                if (prologue == null)
+                {
+                    Log.Fail("cannot read " + names[i]);
+                    continue;
+                }
+                bool match = true;
+                for (int j = 0; j < expectedPrologue.Length; j++)
+                {
+                    if (prologue[j] != expectedPrologue[j]) { match = false; break; }
+                }
+                if (!match)
+                {
+                    Log.Warn(names[i] + " prologue changed - RVA stale, not patching.");
+                    Log.Info("re-derive with -dump, or pass -rva <start>,<login>,<getter>");
+                    continue;
+                }
+
+                byte[] code = Payload.ProtobufHook(prologue, site + 20, seedSlot);
+                ulong codeAddress = trampolineBase + (ulong)offset;
+                if (!Proc.Write(process, codeAddress, code))
+                {
+                    Log.Fail("failed to write the hook body for " + names[i]);
+                    continue;
+                }
+                offset += code.Length;
+                offset = (offset + 15) & ~15;
+
+                if (HookJump(process, site, codeAddress, 20))
+                {
+                    installed++;
+                    Log.Ok(names[i] + " hooked");
+                }
+            }
+
+            ulong getter = libBase + options.RvaGetter;
+            Log.Hex("API::get_user_hwid @", getter);
+            if (Proc.Read(process, getter, 8) != null)
+            {
+                byte[] code = Payload.GetterHook(seedSlot);
+                ulong codeAddress = trampolineBase + (ulong)offset;
+                if (Proc.Write(process, codeAddress, code))
+                {
+                    offset += code.Length;
+                    offset = (offset + 15) & ~15;
+                    if (HookJump(process, getter, codeAddress, 14))
+                    {
+                        installed++;
+                        Log.Ok("API::get_user_hwid hooked");
+                    }
+                }
+            }
+
+            if (installed == 0)
+            {
+                Log.Warn("no libexitlag entry point was patched.");
+                Log.Info("the identity wipe alone still forces a fresh install id.");
+            }
+            return installed;
+        }
+
+        // 14-byte absolute jmp, nop-padded to the stolen length.
+        private static bool HookJump(IntPtr process, ulong site, ulong destination, int stolenLength)
+        {
+            var patch = new byte[stolenLength];
+            patch[0] = 0xFF;
+            patch[1] = 0x25;
+            patch[2] = 0x00; patch[3] = 0x00; patch[4] = 0x00; patch[5] = 0x00;
+            Array.Copy(BitConverter.GetBytes(destination), 0, patch, 6, 8);
+            for (int i = 14; i < stolenLength; i++) patch[i] = 0x90;
+
+            uint old;
+            if (!Native.VirtualProtectEx(process, new IntPtr((long)site), new IntPtr(stolenLength),
+                Native.PAGE_EXECUTE_READWRITE, out old))
+            {
+                Log.Fail("VirtualProtectEx failed at 0x" + site.ToString("X", CultureInfo.InvariantCulture));
+                return false;
+            }
+
+            bool ok = Proc.Write(process, site, patch);
+            uint ignored;
+            Native.VirtualProtectEx(process, new IntPtr((long)site), new IntPtr(stolenLength), old, out ignored);
+
+            if (ok) Native.FlushInstructionCache(process, new IntPtr((long)site), new IntPtr(stolenLength));
+            return ok;
+        }
+
+        // -------------------------------------------------------------------
+        //  diagnostics
+        // -------------------------------------------------------------------
+        public static void Verify(IntPtr process, uint pid, Options options)
+        {
+            Log.Step("Modules");
+            List<Native.MODULEENTRY32W> modules = Proc.Modules(pid);
+            ulong exeBase = 0;
+            ulong libBase = 0;
+            ulong qtBase = 0;
+            foreach (Native.MODULEENTRY32W m in modules)
+            {
+                if (string.Equals(m.szModule, ExitLagExe, StringComparison.OrdinalIgnoreCase))
+                    exeBase = (ulong)m.modBaseAddr.ToInt64();
+                else if (string.Equals(m.szModule, LibModule, StringComparison.OrdinalIgnoreCase))
+                    libBase = (ulong)m.modBaseAddr.ToInt64();
+                else if (string.Equals(m.szModule, "Qt6Network.dll", StringComparison.OrdinalIgnoreCase))
+                    qtBase = (ulong)m.modBaseAddr.ToInt64();
+            }
+
+            Console.WriteLine("  modules        : " + modules.Count);
+            Console.WriteLine("  ExitLag.exe    : " + (exeBase != 0 ? "0x" + exeBase.ToString("X") : "missing"));
+            Console.WriteLine("  libexitlag.dll : " + (libBase != 0 ? "0x" + libBase.ToString("X") : "missing"));
+            Console.WriteLine("  Qt6Network.dll : " + (qtBase != 0 ? "0x" + qtBase.ToString("X") : "missing"));
+
+            if (exeBase != 0)
+            {
+                Log.Step("StartOptions call sites");
+                ulong size = Proc.ImageSize(process, exeBase);
+                if (size == 0) size = 0x08000000;
+                Sig loose = Sig.Parse("48 8B D3 48 8D ?? ?? FF 15 ?? ?? ?? ?? 90");
+                List<ulong> hits = Scanner.ScanAll(process, exeBase, size, loose, 8);
+                if (hits.Count == 0) Log.Warn("no candidate call site");
+                foreach (ulong hit in hits)
+                    Console.WriteLine("  0x" + hit.ToString("X") + "   RVA 0x" + (hit - exeBase).ToString("X"));
+            }
+
+            if (libBase != 0)
+            {
+                Log.Step("libexitlag prologues");
+                byte[] expected = new byte[]
+                {
+                    0x48, 0x89, 0x5C, 0x24, 0x08,
+                    0x48, 0x89, 0x6C, 0x24, 0x18,
+                    0x48, 0x89, 0x74, 0x24, 0x20
+                };
+                ReportRva(process, libBase, "API::start", options.RvaStart, expected);
+                ReportRva(process, libBase, "API::login_again", options.RvaLogin, expected);
+                ReportRva(process, libBase, "API::get_user_hwid", options.RvaGetter, null);
+
+                Log.Step("prologue candidates (for a stale RVA)");
+                ulong libSize = Proc.ImageSize(process, libBase);
+                if (libSize == 0) libSize = 0x04000000;
+                List<ulong> hits = Scanner.ScanAll(process, libBase, libSize,
+                    new Sig { Value = expected, IsFixed = AllFixed(expected.Length) }, 16);
+                foreach (ulong hit in hits)
+                    Console.WriteLine("  0x" + hit.ToString("X") + "   RVA 0x" + (hit - libBase).ToString("X"));
+            }
+        }
+
+        private static bool[] AllFixed(int length)
+        {
+            var flags = new bool[length];
+            for (int i = 0; i < length; i++) flags[i] = true;
+            return flags;
+        }
+
+        private static void ReportRva(IntPtr process, ulong baseAddress, string name,
+                                      ulong rva, byte[] expected)
+        {
+            ulong site = baseAddress + rva;
+            byte[] head = Proc.Read(process, site, expected == null ? 8 : expected.Length);
+            if (head == null)
+            {
+                Console.WriteLine("  " + name.PadRight(20) + " RVA 0x" + rva.ToString("X")
+                                  + "  unreadable");
+                return;
+            }
+            string verdict = "ok";
+            if (expected != null)
+            {
+                for (int i = 0; i < expected.Length; i++)
+                {
+                    if (head[i] != expected[i]) { verdict = "PROLOGUE MISMATCH"; break; }
+                }
+            }
+            Console.WriteLine("  " + name.PadRight(20) + " RVA 0x" + rva.ToString("X")
+                              + "  " + verdict);
+        }
+
+        public static void Dump(IntPtr process, uint pid, string directory)
+        {
+            Directory.CreateDirectory(directory);
+            foreach (Native.MODULEENTRY32W m in Proc.Modules(pid))
+            {
+                bool wanted = string.Equals(m.szModule, ExitLagExe, StringComparison.OrdinalIgnoreCase)
+                           || string.Equals(m.szModule, LibModule, StringComparison.OrdinalIgnoreCase);
+                if (!wanted) continue;
+
+                ulong baseAddress = (ulong)m.modBaseAddr.ToInt64();
+                ulong size = Proc.ImageSize(process, baseAddress);
+                if (size == 0) size = m.modBaseSize;
+                if (size == 0) continue;
+
+                var image = new byte[size];
+                int chunk = 0x10000;
+                int done = 0;
+                while (done < (int)size)
+                {
+                    int take = Math.Min(chunk, (int)size - done);
+                    byte[] block = Proc.Read(process, baseAddress + (ulong)done, take);
+                    if (block != null) Array.Copy(block, 0, image, done, take);
+                    done += take;
+                }
+
+                string path = Path.Combine(directory, m.szModule);
+                File.WriteAllBytes(path, image);
+                Log.Ok("dumped " + path + " (" + image.Length + " bytes)");
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  identity wipe
+    // -----------------------------------------------------------------------
+
+    internal static class Wipe
+    {
+        public static void Run()
+        {
+            Log.Step("Stopping ExitLag processes and services");
+            Run("sc", "stop ExitLag");
+            Run("sc", "stop ExitLagService");
+            Run("sc", "stop libexitlag");
+            Run("sc", "stop ExitLagHelperService");
+            System.Threading.Thread.Sleep(400);
+
+            for (int pass = 0; pass < 8; pass++)
+            {
+                bool any = Proc.FindPid("ExitLag.exe") != 0
+                           || Proc.FindPid("libexitlag.exe") != 0
+                           || Proc.FindPid("ExitLagService.exe") != 0
+                           || Proc.FindPid("ExitLagHelper.exe") != 0;
+                if (!any) break;
+                Run("taskkill", "/F /T /IM ExitLag.exe");
+                Run("taskkill", "/F /T /IM libexitlag.exe");
+                Run("taskkill", "/F /T /IM ExitLagService.exe");
+                Run("taskkill", "/F /T /IM ExitLagHelper.exe");
+                System.Threading.Thread.Sleep(250);
+            }
+
+            Log.Step("Clearing persisted install identity");
+
+            string[] roots = new string[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
+            };
+
+            foreach (string root in roots)
+            {
+                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                Remove(Path.Combine(root, "ExitLag"));
+                Remove(Path.Combine(root, "exitlag"));
+                Remove(Path.Combine(root, "ExitLagSpoofer"));
+            }
+
+            string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            if (!string.IsNullOrEmpty(profile))
+                Remove(Path.Combine(Path.Combine(profile, "Documents"), "ExitLag"));
+
+            string[] installDirs = new string[]
+            {
+                @"C:\Program Files\ExitLag",
+                @"C:\Program Files (x86)\ExitLag"
+            };
+
+            string[] patterns = new string[] { "*.db", "*.sqlite", "*.sqlite3", "*.ini", "*.dat" };
+            foreach (string dir in installDirs)
+            {
+                if (!Directory.Exists(dir)) continue;
+                foreach (string pattern in patterns)
+                {
+                    try
+                    {
+                        foreach (string file in Directory.GetFiles(dir, pattern))
+                            File.Delete(file);
+                    }
+                    catch (Exception ex) { Log.Dbgr("skip " + ex.Message); }
+                }
+                Remove(Path.Combine(dir, "data"));
+                Remove(Path.Combine(dir, "cache"));
+                Remove(Path.Combine(dir, "config"));
+                Remove(Path.Combine(dir, "settings"));
+            }
+
+            Run("reg", "delete \"HKCU\\Software\\ExitLag\" /f");
+            Run("reg", "delete \"HKCU\\Software\\exitlag\" /f");
+            Run("reg", "delete \"HKLM\\Software\\ExitLag\" /f");
+            Run("reg", "delete \"HKLM\\Software\\WOW6432Node\\ExitLag\" /f");
+
+            Log.Ok("identity cache cleared");
+        }
+
+        private static void Remove(string path)
+        {
+            if (!Directory.Exists(path)) return;
+            try
+            {
+                Directory.Delete(path, true);
+                Log.Dbgr("removed " + path);
             }
             catch (Exception ex)
             {
-                Err(ex.GetType().Name + ": " + ex.Message);
+                Log.Warn("could not remove " + path + ": " + ex.Message);
+            }
+        }
+
+        private static void Run(string file, string arguments)
+        {
+            try
+            {
+                var info = new ProcessStartInfo(file, arguments);
+                info.UseShellExecute = false;
+                info.CreateNoWindow = true;
+                info.RedirectStandardOutput = true;
+                info.RedirectStandardError = true;
+                using (Process p = Process.Start(info))
+                {
+                    if (p == null) return;
+                    p.StandardOutput.ReadToEnd();
+                    p.StandardError.ReadToEnd();
+                    p.WaitForExit(15000);
+                }
+            }
+            catch { }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    //  program
+    // -----------------------------------------------------------------------
+
+    internal static class Program
+    {
+        private static Options _opts;
+
+        private static int Main(string[] args)
+        {
+            _opts = ParseArgs(args);
+            Log.Quiet = _opts.Quiet;
+            Log.Banner();
+
+            if (!Environment.Is64BitOperatingSystem || !Environment.Is64BitProcess)
+            {
+                Log.Fail("this tool has to run as x64 - rebuild with build.cmd");
+                Pause();
+                return 4;
+            }
+
+            string mode = _opts.Mode;
+            try
+            {
+                if (mode == "wipe")
+                {
+                    Wipe.Run();
+                    Pause();
+                    return 0;
+                }
+
+                // Offline self-check: write every shellcode blob to disk so the
+                // byte streams can be disassembled without a Windows target.
+                if (mode == "emit")
+                {
+                    EmitPayloads(_opts.DumpDir);
+                    Pause();
+                    return 0;
+                }
+
+                if (!Native.EnableDebugPrivilege())
+                    Log.Dbgr("SeDebugPrivilege not granted, continuing");
+
+                uint pid = Proc.FindPid(Patcher.ExitLagExe);
+
+                if (mode == "attach" && pid == 0)
+                {
+                    Log.Fail("ExitLag.exe is not running.");
+                    Pause();
+                    return 2;
+                }
+
+                if (pid == 0)
+                {
+                    if (mode == "run")
+                    {
+                        Wipe.Run();
+                        if (!_opts.NoLaunch) Launch();
+                        pid = WaitForProcess(30);
+                    }
+                    else if (mode == "verify" || mode == "dump")
+                    {
+                        Log.Fail("ExitLag.exe is not running - start it first.");
+                        Pause();
+                        return 2;
+                    }
+                }
+                else if (mode == "run")
+                {
+                    Log.Info("ExitLag.exe already running, patching in place");
+                }
+
+                if (pid == 0)
+                {
+                    Log.Fail("ExitLag.exe did not start.");
+                    Pause();
+                    return 2;
+                }
+                Log.Hex("pid", pid);
+
+                IntPtr process = Native.OpenProcess(Native.PROCESS_ALL_ACCESS, false, pid);
+                if (process == IntPtr.Zero)
+                {
+                    Log.Fail("OpenProcess failed (" + Marshal.GetLastWin32Error() + ") - run elevated.");
+                    Pause();
+                    return 3;
+                }
+
+                try
+                {
+                    if (mode == "dump")
+                    {
+                        Patcher.Dump(process, pid, _opts.DumpDir);
+                        Pause();
+                        return 0;
+                    }
+                    if (mode == "verify")
+                    {
+                        Patcher.Verify(process, pid, _opts);
+                        Pause();
+                        return 0;
+                    }
+
+                    // ExitLag spawns its helper tree a moment after the window,
+                    // give the module list time to settle before scanning.
+                    System.Threading.Thread.Sleep(1000);
+
+                    Report report = Patcher.Run(process, pid, _opts);
+                    Summary(report, mode);
+                }
+                finally { Native.CloseHandle(process); }
+
+                Pause();
+                return 0;
+            }
+            catch (Exception ex)
+            {
+                Log.Fail(ex.GetType().Name + ": " + ex.Message);
+                Log.Dbgr(ex.StackTrace);
                 Pause();
                 return 1;
             }
         }
 
-        // --- argument parsing ----------------------------------------------
-
-        private static Options ParseArgs(string[] args)
+        private static void Summary(Report report, string mode)
         {
-            var options = new Options();
-            string[] all = Environment.GetCommandLineArgs();
-            if (all.Length > 1)
-            {
-                options.RawArgs = new string[all.Length - 1];
-                Array.Copy(all, 1, options.RawArgs, 0, all.Length - 1);
-            }
-            else options.RawArgs = new string[0];
+            Log.Step("summary");
+            Row(report.StartOptions, "StartOptions id strings", "inline hook");
+            Row(report.Adapters || report.AdaptersQt, "adapter MAC", "IAT wrapper");
+            Row(report.Concurrency, "hardware concurrency",
+                report.Concurrency ? report.ConcurrencyValue + " threads" : "unpatched");
+            Row(report.ProtocolHooks > 0, "libexitlag identity",
+                report.ProtocolHooks + " entry point(s)");
 
-            foreach (string raw in args)
-            {
-                if (raw == null || raw.Length == 0) continue;
-                if (raw[0] == '-' || raw[0] == '/')
-                {
-                    string flag = raw.Substring(1).Trim().ToLowerInvariant();
-                    switch (flag)
-                    {
-                        case "new":
-                        case "n": options.ForceNew = true; break;
-                        case "restore": options.Mode = "restore"; break;
-                        case "show": options.Mode = "show"; break;
-                        case "verify": options.Mode = "verify"; break;
-                        case "help":
-                        case "h":
-                        case "?": options.Mode = "help"; break;
-                        case "apply": options.Mode = "apply"; break;
-                        case "nolaunch": options.NoLaunch = true; break;
-                        case "elevated": options.ElevatedLaunch = true; break;
-                        case "skipregistry": options.SkipRegistry = true; break;
-                        case "skipsmbios": options.SkipSmbios = true; break;
-                        case "skipvolume": options.SkipVolume = true; break;
-                        case "skipnetwork": options.SkipNetwork = true; break;
-                        case "skipstate": options.SkipState = true; break;
-                        case "reboot": options.Reboot = true; break;
-                        case "quiet": options.Quiet = true; break;
-                        case "wipestate": options.WipeState = true; break;
-                        default: Warn("unknown flag: " + raw); break;
-                    }
-                }
-                else if (options.TargetPath == null) options.TargetPath = raw;
-            }
-            return options;
+            Console.WriteLine();
+            Log.Ok("new device identity is live for this run.");
+            Log.Info("create the account now - the id resets when ExitLag restarts.");
+            if (mode == "run") Log.Info("run again (no -nowipe) for the next account.");
         }
 
-        // --- console --------------------------------------------------------
-
-        private static void Color(string text, ConsoleColor color)
+        private static void Row(bool ok, string name, string detail)
         {
+            ConsoleColor prev = Console.ForegroundColor;
             try
             {
-                ConsoleColor previous = Console.ForegroundColor;
-                Console.ForegroundColor = color;
-                Console.WriteLine(text);
-                Console.ForegroundColor = previous;
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.Write("      ");
+                Console.ForegroundColor = ok ? ConsoleColor.Green : ConsoleColor.DarkGray;
+                Console.Write(ok ? "*" : "-");
+                Console.ForegroundColor = ConsoleColor.Gray;
+                Console.Write("  " + name.PadRight(26));
+                Console.ForegroundColor = ConsoleColor.DarkGray;
+                Console.Write("....  ");
+                Console.ForegroundColor = ok ? ConsoleColor.Green : ConsoleColor.DarkGray;
+                Console.WriteLine(detail);
             }
-            catch (IOException) { Console.WriteLine(text); }
+            finally { Console.ForegroundColor = prev; }
         }
 
-        private static void Step(string text) { Color("  [*] " + text, ConsoleColor.Cyan); }
-        private static void Ok(string text) { Color("  [+] " + text, ConsoleColor.Green); }
-        private static void Note(string text) { Color("  [~] " + text, ConsoleColor.DarkGray); }
-        private static void Warn(string text) { Color("  [!] " + text, ConsoleColor.Yellow); }
-        private static void Err(string text) { Color("  [-] " + text, ConsoleColor.Red); }
-
-        private static void Banner()
+        private static uint WaitForProcess(int seconds)
         {
-            Console.WriteLine();
-            Color("  ExitLagSpoofer  -  portable identity reset", ConsoleColor.White);
-            Color("  ----------------------------------------", ConsoleColor.DarkGray);
-            Color("  mode    : " + _opts.Mode, ConsoleColor.Gray);
-            if (!string.IsNullOrEmpty(_opts.TargetPath))
-                Color("  target  : " + _opts.TargetPath, ConsoleColor.Gray);
-            Console.WriteLine();
+            for (int i = 0; i < seconds * 2; i++)
+            {
+                uint pid = Proc.FindPid(Patcher.ExitLagExe);
+                if (pid != 0) return pid;
+                System.Threading.Thread.Sleep(500);
+            }
+            return 0;
+        }
+
+        // Deterministic inputs so the emitted blobs are reproducible and the
+        // jump targets are recognisable in a disassembler.
+        private static void EmitPayloads(string directory)
+        {
+            Directory.CreateDirectory(directory);
+            var stolen = new byte[] { 0x48, 0x8B, 0xD3, 0x48, 0x8D, 0x4D, 0x27 };
+            var prologue = new byte[]
+            {
+                0x48, 0x89, 0x5C, 0x24, 0x08,
+                0x48, 0x89, 0x6C, 0x24, 0x18,
+                0x48, 0x89, 0x74, 0x24, 0x20
+            };
+
+            File.WriteAllBytes(Path.Combine(directory, "startoptions.bin"),
+                Payload.StartOptionsHook(stolen, 0x1111111111111101UL,
+                                         0x2222222222222202UL, 0x3333333333333303UL));
+            File.WriteAllBytes(Path.Combine(directory, "protobuf.bin"),
+                Payload.ProtobufHook(prologue, 0x2222222222222202UL, 0x3333333333333303UL));
+            File.WriteAllBytes(Path.Combine(directory, "getter.bin"),
+                Payload.GetterHook(0x3333333333333303UL));
+            File.WriteAllBytes(Path.Combine(directory, "adapter.bin"),
+                Payload.AdapterHook(0x1111111111111101UL));
+
+            Log.Ok("payload blobs written to " + Path.GetFullPath(directory));
+        }
+
+        private static void Launch()
+        {
+            string[] candidates = new string[]
+            {
+                Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "ExitLag.exe"),
+                @"C:\Program Files\ExitLag\ExitLag.exe",
+                @"C:\Program Files (x86)\ExitLag\ExitLag.exe"
+            };
+
+            foreach (string candidate in candidates)
+            {
+                if (!File.Exists(candidate)) continue;
+                try
+                {
+                    var info = new ProcessStartInfo(candidate);
+                    info.WorkingDirectory = Path.GetDirectoryName(candidate);
+                    info.UseShellExecute = true;
+                    Process.Start(info);
+                    Log.Ok("launched " + candidate);
+                    return;
+                }
+                catch (Exception ex) { Log.Warn("launch failed: " + ex.Message); }
+            }
+            Log.Warn("ExitLag.exe not found in the usual places - start it yourself.");
         }
 
         private static void Pause()
@@ -453,1445 +1956,94 @@ namespace ExitLagSpoofer
             catch (IOException) { }
         }
 
+        private static Options ParseArgs(string[] args)
+        {
+            var options = new Options();
+            string[] all = Environment.GetCommandLineArgs();
+            if (all.Length > 1)
+            {
+                options.RawArgs = new string[all.Length - 1];
+                Array.Copy(all, 1, options.RawArgs, 0, all.Length - 1);
+            }
+            else options.RawArgs = new string[0];
+
+            for (int i = 0; i < args.Length; i++)
+            {
+                string raw = args[i];
+                if (raw == null || raw.Length == 0) continue;
+
+                if (raw[0] == '-' || raw[0] == '/')
+                {
+                    string flag = raw.Substring(1).ToLowerInvariant();
+                    switch (flag)
+                    {
+                        case "run": options.Mode = "run"; break;
+                        case "attach": options.Mode = "attach"; break;
+                        case "wipe": options.Mode = "wipe"; break;
+                        case "verify": options.Mode = "verify"; break;
+                        case "dump": options.Mode = "dump"; break;
+                        case "emit": options.Mode = "emit"; break;
+                        case "nowipe": options.Mode = "attach"; break;
+                        case "nolaunch": options.NoLaunch = true; break;
+                        case "quiet": options.Quiet = true; break;
+                        case "rva":
+                            if (i + 1 < args.Length)
+                            {
+                                string[] parts = args[++i].Split(',');
+                                if (parts.Length == 3)
+                                {
+                                    options.RvaStart = ParseHex(parts[0], options.RvaStart);
+                                    options.RvaLogin = ParseHex(parts[1], options.RvaLogin);
+                                    options.RvaGetter = ParseHex(parts[2], options.RvaGetter);
+                                    options.RvaOverridden = true;
+                                }
+                                else Log.Warn("-rva wants <start>,<login>,<getter>");
+                            }
+                            break;
+                        case "h":
+                        case "help":
+                        case "?":
+                            Usage();
+                            Environment.Exit(0);
+                            break;
+                        default:
+                            Log.Warn("unknown flag: " + raw);
+                            break;
+                    }
+                }
+                else if (options.Mode == "dump" || options.Mode == "emit")
+                {
+                    options.DumpDir = raw;
+                }
+            }
+            return options;
+        }
+
+        private static ulong ParseHex(string text, ulong fallback)
+        {
+            ulong value;
+            if (ulong.TryParse(text.Trim().Replace("0x", ""), NumberStyles.HexNumber,
+                               CultureInfo.InvariantCulture, out value))
+                return value;
+            return fallback;
+        }
+
         private static void Usage()
         {
             Console.WriteLine("  usage");
-            Console.WriteLine("    ExitLagSpoofer.exe                        pick ExitLag.exe, apply, launch");
-            Console.WriteLine("    ExitLagSpoofer.exe \"C:\\...\\ExitLag.exe\"   apply to that path");
-            Console.WriteLine("    ExitLagSpoofer.exe -new <path>            force a fresh identity");
-            Console.WriteLine("    ExitLagSpoofer.exe -restore               put every original back");
-            Console.WriteLine("    ExitLagSpoofer.exe -verify                live values vs stored identity");
-            Console.WriteLine("    ExitLagSpoofer.exe -show                  dump profile and backup manifest");
+            Console.WriteLine("    ExitLagPatch.exe                 wipe, launch, patch");
+            Console.WriteLine("    ExitLagPatch.exe -attach         patch a running ExitLag");
+            Console.WriteLine("    ExitLagPatch.exe -wipe           clear the stored identity only");
+            Console.WriteLine("    ExitLagPatch.exe -verify         modules, call sites, RVA check");
+            Console.WriteLine("    ExitLagPatch.exe -dump [dir]     dump modules for IDA");
+            Console.WriteLine("    ExitLagPatch.exe -emit [dir]     write the shellcode blobs for inspection");
             Console.WriteLine();
             Console.WriteLine("  flags");
-            Console.WriteLine("    -nolaunch       do not start ExitLag after applying");
-            Console.WriteLine("    -elevated       launch ExitLag at admin integrity (default: user)");
-            Console.WriteLine("    -skipregistry   skip MachineGuid / ProductId / BIOS strings");
-            Console.WriteLine("    -skipsmbios     skip the SMBIOS cache uuid patch");
-            Console.WriteLine("    -skipvolume     skip the NTFS volume serial rewrite");
-            Console.WriteLine("    -skipnetwork    skip the MAC rotation");
-            Console.WriteLine("    -skipstate      skip the ExitLag local state wipe");
-            Console.WriteLine("    -wipestate      also drop storage.db and log the account out");
-            Console.WriteLine("    -reboot         reboot after applying");
-            Console.WriteLine("    -quiet          no pause at the end");
+            Console.WriteLine("    -noLaunch        do not start ExitLag");
+            Console.WriteLine("    -quiet           no pause at the end");
+            Console.WriteLine("    -rva s,l,g       override libexitlag RVAs (hex)");
             Console.WriteLine();
-            Console.WriteLine("  portable files live next to the exe: profile.dat, original.dat, backup\\");
-        }
-
-        // --- environment ----------------------------------------------------
-
-        private static bool CanWrite(string directory)
-        {
-            try
-            {
-                string probe = Path.Combine(directory, "." + Guid.NewGuid().ToString("N") + ".tmp");
-                using (FileStream stream = File.Create(probe)) { }
-                File.Delete(probe);
-                return true;
-            }
-            catch { return false; }
-        }
-
-        private static bool IsAdmin()
-        {
-            WindowsIdentity identity = WindowsIdentity.GetCurrent();
-            WindowsPrincipal principal = new WindowsPrincipal(identity);
-            return principal.IsInRole(WindowsBuiltInRole.Administrator);
-        }
-
-        private static int Elevate(string[] args)
-        {
-            try
-            {
-                var start = new ProcessStartInfo();
-                start.FileName = System.Reflection.Assembly.GetExecutingAssembly().Location;
-                start.Arguments = QuoteArgs(args);
-                start.Verb = "runas";
-                start.UseShellExecute = true;
-                Process.Start(start);
-                return 0;
-            }
-            catch (Exception ex)
-            {
-                Warn("could not elevate: " + ex.Message);
-                return 3;
-            }
-        }
-
-        private static string QuoteArgs(string[] args)
-        {
-            if (args == null || args.Length == 0) return "";
-            var builder = new StringBuilder();
-            foreach (string arg in args)
-            {
-                if (builder.Length > 0) builder.Append(' ');
-                if (arg.IndexOf(' ') >= 0 || arg.IndexOf('\t') >= 0)
-                    builder.Append('"').Append(arg).Append('"');
-                else
-                    builder.Append(arg);
-            }
-            return builder.ToString();
-        }
-
-        // --- random / formatting -------------------------------------------
-
-        private static byte[] RandomBytes(int count)
-        {
-            byte[] buffer = new byte[count];
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
-                rng.GetBytes(buffer);
-            return buffer;
-        }
-
-        private static string Hex(byte[] data)
-        {
-            if (data == null) return "";
-            var builder = new StringBuilder(data.Length * 2);
-            foreach (byte b in data) builder.Append(b.ToString("x2"));
-            return builder.ToString();
-        }
-
-        private static string NewAlnum(int length)
-        {
-            const string alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-            var builder = new StringBuilder(length);
-            byte[] randomness = RandomBytes(length);
-            for (int i = 0; i < length; i++)
-                builder.Append(alphabet[randomness[i] % alphabet.Length]);
-            return builder.ToString();
-        }
-
-        private static string NewMac()
-        {
-            byte[] bytes = RandomBytes(6);
-            bytes[0] = (byte)((bytes[0] & 0xFC) | 0x02);
-            var builder = new StringBuilder(17);
-            for (int i = 0; i < 6; i++)
-            {
-                if (i > 0) builder.Append(':');
-                builder.Append(bytes[i].ToString("x2"));
-            }
-            return builder.ToString();
-        }
-
-        private static string FormatMac(PhysicalAddress address)
-        {
-            if (address == null) return "";
-            byte[] bytes = address.GetAddressBytes();
-            var builder = new StringBuilder(bytes.Length * 3);
-            for (int i = 0; i < bytes.Length; i++)
-            {
-                if (i > 0) builder.Append(':');
-                builder.Append(bytes[i].ToString("x2"));
-            }
-            return builder.ToString();
-        }
-
-        private static string Enc(string text)
-        {
-            return Convert.ToBase64String(Encoding.UTF8.GetBytes(text ?? ""));
-        }
-
-        private static string Dec(string text)
-        {
-            return Encoding.UTF8.GetString(Convert.FromBase64String(text));
-        }
-
-        private static string ProfileHash(Profile profile)
-        {
-            var builder = new StringBuilder();
-            builder.Append(profile.MachineGuid).Append('|')
-                   .Append(profile.ProductId).Append('|')
-                   .Append(profile.VolumeSerial64).Append('|')
-                   .Append(Hex(profile.SmbiosUuid)).Append('|');
-            foreach (MacEntry mac in profile.Macs) builder.Append(mac.Mac).Append(',');
-
-            using (SHA256 sha = SHA256.Create())
-            {
-                byte[] hash = sha.ComputeHash(Encoding.UTF8.GetBytes(builder.ToString()));
-                var text = new StringBuilder();
-                for (int i = 0; i < 8; i++) text.Append(hash[i].ToString("x2"));
-                return text.ToString();
-            }
-        }
-
-        // --- profile --------------------------------------------------------
-
-        private static Profile CreateProfile(Profile previous)
-        {
-            int pick;
-            using (RandomNumberGenerator rng = RandomNumberGenerator.Create())
-            {
-                byte[] seed = new byte[4];
-                rng.GetBytes(seed);
-                pick = (int)(BitConverter.ToUInt32(seed, 0) % (uint)Vendors.Length);
-            }
-            string[] vendor = Vendors[pick];
-
-            var profile = new Profile();
-            profile.Created = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-            profile.MachineGuid = Guid.NewGuid().ToString();
-            profile.ProductId = string.Join("-", new string[]
-            {
-                NewAlnum(5), NewAlnum(5), NewAlnum(5), NewAlnum(5), NewAlnum(5)
-            });
-            profile.InstallDate = (int)(new DateTime(2023, 1, 1, 0, 0, 0, DateTimeKind.Utc)
-                .AddDays(RandomBytes(1)[0] * 3 + RandomBytes(1)[0])
-                .Subtract(new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds);
-            profile.VolumeSerial64 = Hex(RandomBytes(8)).ToUpperInvariant();
-
-            profile.SmbiosUuid = RandomBytes(16);
-            profile.SmbiosUuid[6] = (byte)((profile.SmbiosUuid[6] & 0x0F) | 0x40);
-            profile.SmbiosUuid[8] = (byte)((profile.SmbiosUuid[8] & 0x3F) | 0x80);
-
-            profile.Bios.SystemManufacturer = vendor[0];
-            profile.Bios.SystemProductName = vendor[1];
-            profile.Bios.SystemVersion = "Rev 1.0" + NewAlnum(2);
-            profile.Bios.SystemSerialNumber = NewAlnum(12);
-            profile.Bios.SystemSku = "SKU-" + NewAlnum(8);
-            profile.Bios.SystemFamily = vendor[4];
-            profile.Bios.BoardManufacturer = vendor[2];
-            profile.Bios.BoardProduct = vendor[1];
-            profile.Bios.BoardSerialNumber = NewAlnum(12);
-            profile.Bios.BiosVendor = vendor[3];
-            profile.Bios.BiosVersion = "2." + RandomBytes(1)[0].ToString("D2") + "."
-                + (1000 + (RandomBytes(2)[0] * 4 + RandomBytes(2)[1]) % 9000).ToString(CultureInfo.InvariantCulture);
-            profile.Bios.BiosReleaseDate = new string[]
-            {
-                "01/12/2024", "03/08/2024", "07/22/2023", "11/05/2024", "02/14/2025"
-            }[RandomBytes(1)[0] % 5];
-            profile.Bios.BiosVersionList = new string[]
-            {
-                "ALASKA - 1072009", vendor[3], "American Megatrends - 5000C"
-            };
-
-            if (previous != null)
-            {
-                foreach (MacEntry mac in previous.Macs)
-                {
-                    profile.Macs.Add(new MacEntry
-                    {
-                        AdapterGuid = mac.AdapterGuid,
-                        AdapterName = mac.AdapterName,
-                        Mac = null,
-                        OriginalMac = mac.OriginalMac
-                    });
-                }
-            }
-            return profile;
-        }
-
-        private static Profile LoadProfile()
-        {
-            if (!File.Exists(_profilePath)) return null;
-            var profile = new Profile();
-            foreach (string line in File.ReadAllLines(_profilePath))
-            {
-                int split = line.IndexOf('=');
-                if (split <= 0) continue;
-                string key = line.Substring(0, split);
-                string value = line.Substring(split + 1);
-
-                switch (key)
-                {
-                    case "created": profile.Created = Dec(value); break;
-                    case "machineGuid": profile.MachineGuid = Dec(value); break;
-                    case "productId": profile.ProductId = Dec(value); break;
-                    case "installDate": int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out profile.InstallDate); break;
-                    case "volumeSerial": profile.VolumeSerial64 = Dec(value); break;
-                    case "smbiosUuid": profile.SmbiosUuid = Convert.FromBase64String(value); break;
-                    case "bios.manufacturer": profile.Bios.SystemManufacturer = Dec(value); break;
-                    case "bios.product": profile.Bios.SystemProductName = Dec(value); break;
-                    case "bios.version": profile.Bios.SystemVersion = Dec(value); break;
-                    case "bios.serial": profile.Bios.SystemSerialNumber = Dec(value); break;
-                    case "bios.sku": profile.Bios.SystemSku = Dec(value); break;
-                    case "bios.family": profile.Bios.SystemFamily = Dec(value); break;
-                    case "bios.boardManufacturer": profile.Bios.BoardManufacturer = Dec(value); break;
-                    case "bios.boardProduct": profile.Bios.BoardProduct = Dec(value); break;
-                    case "bios.boardSerial": profile.Bios.BoardSerialNumber = Dec(value); break;
-                    case "bios.vendor": profile.Bios.BiosVendor = Dec(value); break;
-                    case "bios.biosVersion": profile.Bios.BiosVersion = Dec(value); break;
-                    case "bios.biosDate": profile.Bios.BiosReleaseDate = Dec(value); break;
-                    case "bios.versionList":
-                    {
-                        string[] parts = Dec(value).Split(new string[] { "\u0001" }, StringSplitOptions.None);
-                        profile.Bios.BiosVersionList = parts;
-                        break;
-                    }
-                    case "mac":
-                    {
-                        string[] parts = value.Split('|');
-                        if (parts.Length >= 4)
-                        {
-                            profile.Macs.Add(new MacEntry
-                            {
-                                AdapterGuid = Dec(parts[0]),
-                                AdapterName = Dec(parts[1]),
-                                Mac = Dec(parts[2]),
-                                OriginalMac = Dec(parts[3])
-                            });
-                        }
-                        break;
-                    }
-                }
-            }
-            if (profile.MachineGuid == null) return null;
-            return profile;
-        }
-
-        private static void SaveProfile(Profile profile)
-        {
-            var builder = new StringBuilder();
-            builder.AppendLine("schema=1");
-            builder.AppendLine("created=" + Enc(profile.Created));
-            builder.AppendLine("machineGuid=" + Enc(profile.MachineGuid));
-            builder.AppendLine("productId=" + Enc(profile.ProductId));
-            builder.AppendLine("installDate=" + profile.InstallDate.ToString(CultureInfo.InvariantCulture));
-            builder.AppendLine("volumeSerial=" + Enc(profile.VolumeSerial64));
-            builder.AppendLine("smbiosUuid=" + Convert.ToBase64String(profile.SmbiosUuid));
-            builder.AppendLine("bios.manufacturer=" + Enc(profile.Bios.SystemManufacturer));
-            builder.AppendLine("bios.product=" + Enc(profile.Bios.SystemProductName));
-            builder.AppendLine("bios.version=" + Enc(profile.Bios.SystemVersion));
-            builder.AppendLine("bios.serial=" + Enc(profile.Bios.SystemSerialNumber));
-            builder.AppendLine("bios.sku=" + Enc(profile.Bios.SystemSku));
-            builder.AppendLine("bios.family=" + Enc(profile.Bios.SystemFamily));
-            builder.AppendLine("bios.boardManufacturer=" + Enc(profile.Bios.BoardManufacturer));
-            builder.AppendLine("bios.boardProduct=" + Enc(profile.Bios.BoardProduct));
-            builder.AppendLine("bios.boardSerial=" + Enc(profile.Bios.BoardSerialNumber));
-            builder.AppendLine("bios.vendor=" + Enc(profile.Bios.BiosVendor));
-            builder.AppendLine("bios.biosVersion=" + Enc(profile.Bios.BiosVersion));
-            builder.AppendLine("bios.biosDate=" + Enc(profile.Bios.BiosReleaseDate));
-            builder.AppendLine("bios.versionList=" + Enc(string.Join("\u0001", profile.Bios.BiosVersionList ?? new string[0])));
-            foreach (MacEntry mac in profile.Macs)
-            {
-                builder.AppendLine("mac=" + Enc(mac.AdapterGuid) + "|" + Enc(mac.AdapterName)
-                    + "|" + Enc(mac.Mac) + "|" + Enc(mac.OriginalMac));
-            }
-            File.WriteAllText(_profilePath, builder.ToString(), Encoding.UTF8);
-        }
-
-        // --- backup ---------------------------------------------------------
-
-        private static Backup LoadBackup()
-        {
-            var backup = new Backup();
-            backup.Created = DateTime.UtcNow.ToString("o", CultureInfo.InvariantCulture);
-            if (!File.Exists(_backupPath)) return backup;
-
-            foreach (string line in File.ReadAllLines(_backupPath))
-            {
-                int split = line.IndexOf('=');
-                if (split <= 0) continue;
-                string key = line.Substring(0, split);
-                string value = line.Substring(split + 1);
-
-                if (key == "reg")
-                {
-                    string[] parts = value.Split('|');
-                    if (parts.Length >= 5)
-                    {
-                        backup.Registry.Add(new RegBackup
-                        {
-                            Path = Dec(parts[0]),
-                            Name = Dec(parts[1]),
-                            Kind = parts[2],
-                            Existed = parts[3] == "1",
-                            Payload = parts[4]
-                        });
-                    }
-                }
-                else if (key == "smb")
-                {
-                    backup.SmbiosBlob = Convert.FromBase64String(value);
-                }
-                else if (key == "vol")
-                {
-                    string[] parts = value.Split('|');
-                    if (parts.Length >= 2)
-                    {
-                        backup.VolumeDrive = Dec(parts[0]);
-                        ulong serial;
-                        if (ulong.TryParse(parts[1], NumberStyles.HexNumber, CultureInfo.InvariantCulture, out serial))
-                            backup.VolumeSerial = serial;
-                    }
-                }
-            }
-            return backup;
-        }
-
-        private static void SaveBackup(Backup backup)
-        {
-            var builder = new StringBuilder();
-            builder.AppendLine("created=" + Enc(backup.Created));
-            foreach (RegBackup entry in backup.Registry)
-            {
-                builder.AppendLine("reg=" + Enc(entry.Path) + "|" + Enc(entry.Name) + "|"
-                    + entry.Kind + "|" + (entry.Existed ? "1" : "0") + "|" + entry.Payload);
-            }
-            if (backup.SmbiosBlob != null)
-                builder.AppendLine("smb=" + Convert.ToBase64String(backup.SmbiosBlob));
-            if (backup.VolumeDrive != null)
-                builder.AppendLine("vol=" + Enc(backup.VolumeDrive) + "|" + backup.VolumeSerial.ToString("X16"));
-            File.WriteAllText(_backupPath, builder.ToString(), Encoding.UTF8);
-        }
-
-        // --- registry primitives -------------------------------------------
-
-        private static RegistryKey RootFor(string path, out string subKey)
-        {
-            if (path.StartsWith("HKLM\\", StringComparison.OrdinalIgnoreCase))
-            { subKey = path.Substring(5); return Registry.LocalMachine; }
-            if (path.Equals("HKLM", StringComparison.OrdinalIgnoreCase))
-            { subKey = ""; return Registry.LocalMachine; }
-            if (path.StartsWith("HKCU\\", StringComparison.OrdinalIgnoreCase))
-            { subKey = path.Substring(5); return Registry.CurrentUser; }
-            if (path.Equals("HKCU", StringComparison.OrdinalIgnoreCase))
-            { subKey = ""; return Registry.CurrentUser; }
-            if (path.StartsWith("HKCR\\", StringComparison.OrdinalIgnoreCase))
-            { subKey = path.Substring(5); return Registry.ClassesRoot; }
-            throw new ArgumentException("unsupported hive: " + path);
-        }
-
-        private static object GetRegValue(string path, string name)
-        {
-            string subKey;
-            RegistryKey root = RootFor(path, out subKey);
-            using (RegistryKey key = string.IsNullOrEmpty(subKey) ? root : root.OpenSubKey(subKey, false))
-            {
-                if (key == null) return null;
-                return key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-            }
-        }
-
-        private static void SetReg(string path, string name, object value, RegistryValueKind kind)
-        {
-            string subKey;
-            RegistryKey root = RootFor(path, out subKey);
-            using (RegistryKey key = root.CreateSubKey(subKey))
-            {
-                if (key == null) throw new IOException("cannot open " + path);
-                key.SetValue(name, value, kind);
-            }
-        }
-
-        private static void DeleteRegValue(string path, string name)
-        {
-            string subKey;
-            RegistryKey root = RootFor(path, out subKey);
-            using (RegistryKey key = root.OpenSubKey(subKey, true))
-            {
-                if (key != null) key.DeleteValue(name, false);
-            }
-        }
-
-        private static bool RegEquals(string path, string name, object value)
-        {
-            object current = GetRegValue(path, name);
-            if (current == null) return false;
-            if (current is string[] && value is string[])
-                return string.Join("\u0001", (string[])current) == string.Join("\u0001", (string[])value);
-            if (current is byte[] && value is byte[])
-                return Convert.ToBase64String((byte[])current) == Convert.ToBase64String((byte[])value);
-            return string.Equals(Convert.ToString(current, CultureInfo.InvariantCulture),
-                                 Convert.ToString(value, CultureInfo.InvariantCulture),
-                                 StringComparison.Ordinal);
-        }
-
-        private static string DescribeValue(object value)
-        {
-            if (value == null) return "(null)";
-            if (value is string[]) return string.Join(" / ", (string[])value);
-            if (value is byte[]) return "<" + ((byte[])value).Length + " bytes>";
-            return Convert.ToString(value, CultureInfo.InvariantCulture);
-        }
-
-        private static void RecordBackup(Backup backup, string path, string name)
-        {
-            foreach (RegBackup existing in backup.Registry)
-            {
-                if (string.Equals(existing.Path, path, StringComparison.OrdinalIgnoreCase)
-                    && string.Equals(existing.Name, name, StringComparison.OrdinalIgnoreCase))
-                    return;
-            }
-
-            string subKey;
-            RegistryKey root = RootFor(path, out subKey);
-            using (RegistryKey key = string.IsNullOrEmpty(subKey) ? root : root.OpenSubKey(subKey, false))
-            {
-                if (key == null)
-                {
-                    backup.Registry.Add(new RegBackup
-                    {
-                        Path = path, Name = name, Kind = "String", Existed = false, Payload = ""
-                    });
-                }
-                else
-                {
-                    object value = key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-                    if (value == null)
-                    {
-                        backup.Registry.Add(new RegBackup
-                        {
-                            Path = path, Name = name, Kind = "String", Existed = false, Payload = ""
-                        });
-                    }
-                    else
-                    {
-                        RegistryValueKind kind = key.GetValueKind(name);
-                        backup.Registry.Add(new RegBackup
-                        {
-                            Path = path,
-                            Name = name,
-                            Kind = kind.ToString(),
-                            Existed = true,
-                            Payload = EncodeRegPayload(value, kind)
-                        });
-                    }
-                }
-            }
-            SaveBackup(backup);
-        }
-
-        private static string EncodeRegPayload(object value, RegistryValueKind kind)
-        {
-            if (kind == RegistryValueKind.Binary)
-                return Convert.ToBase64String((byte[])value);
-            if (kind == RegistryValueKind.MultiString)
-                return Enc(string.Join("\u0001", (string[])value));
-            if (kind == RegistryValueKind.DWord)
-                return Enc(Convert.ToInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
-            if (kind == RegistryValueKind.QWord)
-                return Enc(Convert.ToUInt64(value, CultureInfo.InvariantCulture).ToString(CultureInfo.InvariantCulture));
-            return Enc(Convert.ToString(value, CultureInfo.InvariantCulture));
-        }
-
-        private static object DecodeRegPayload(string kind, string payload)
-        {
-            RegistryValueKind parsed = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), kind);
-            switch (parsed)
-            {
-                case RegistryValueKind.Binary:
-                    return Convert.FromBase64String(payload);
-                case RegistryValueKind.MultiString:
-                    return Dec(payload).Split(new string[] { "\u0001" }, StringSplitOptions.None);
-                case RegistryValueKind.DWord:
-                    return (int)long.Parse(Dec(payload), CultureInfo.InvariantCulture);
-                case RegistryValueKind.QWord:
-                    return long.Parse(Dec(payload), CultureInfo.InvariantCulture);
-                default:
-                    return Dec(payload);
-            }
-        }
-
-        // --- apply ----------------------------------------------------------
-
-        private static int Apply()
-        {
-            string exe = ResolveTarget(_opts.TargetPath);
-            if (exe == null) { Pause(); return 2; }
-
-            Step("target: " + exe);
-
-            KillExitLag();
-
-            Backup backup = LoadBackup();
-            Profile profile = LoadProfile();
-
-            if (_opts.ForceNew || profile == null)
-            {
-                profile = CreateProfile(profile);
-                SaveProfile(profile);
-                Ok("new identity " + ProfileHash(profile));
-            }
-            else
-            {
-                Ok("stored identity " + ProfileHash(profile));
-            }
-
-            Console.WriteLine();
-
-            if (!_opts.SkipRegistry) { Step("registry identifiers"); ApplyRegistry(profile, backup); }
-            if (!_opts.SkipSmbios) { Console.WriteLine(); Step("smbios cache"); ApplySmbios(profile, backup); }
-            if (!_opts.SkipVolume) { Console.WriteLine(); Step("volume serial"); ApplyVolume(profile, backup, exe); }
-            if (!_opts.SkipNetwork) { Console.WriteLine(); Step("network adapters"); ApplyNetwork(profile, backup); }
-            if (!_opts.SkipState) { Console.WriteLine(); Step("exitlag state"); ClearState(exe); }
-
-            SaveProfile(profile);
-            SaveBackup(backup);
-
-            Console.WriteLine();
-            Step("summary");
-            Ok("identity " + ProfileHash(profile));
-            Ok("machine guid " + profile.MachineGuid);
-            Ok("product id " + profile.ProductId);
-            Ok("volume " + profile.VolumeSerial64);
-            foreach (MacEntry mac in profile.Macs) Ok("nic " + mac.AdapterName + " = " + mac.Mac);
-            Note("originals " + _backupPath);
-            Note("rollback: ExitLagSpoofer.exe -restore");
-
-            if (!_opts.NoLaunch)
-            {
-                Console.WriteLine();
-                Thread.Sleep(400);
-                Launch(exe);
-            }
-
-            if (_opts.Reboot)
-            {
-                Note("rebooting");
-                try { Process.Start("shutdown", "/r /t 5 /c \"ExitLagSpoofer: new hardware identity\""); }
-                catch (Exception ex) { Warn("reboot failed: " + ex.Message); }
-            }
-            else
-            {
-                Note("reboot recommended: smbios cache, volatile HARDWARE keys and a locked system volume need one");
-            }
-
-            Pause();
-            return 0;
-        }
-
-        private static string ResolveTarget(string target)
-        {
-            if (string.IsNullOrEmpty(target))
-            {
-                using (var dialog = new OpenFileDialog())
-                {
-                    dialog.Title = "Select ExitLag.exe";
-                    dialog.Filter = "ExitLag (ExitLag.exe)|ExitLag.exe|Executables (*.exe)|*.exe|All files (*.*)|*.*";
-                    dialog.CheckFileExists = true;
-                    string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-                    string guess = Path.Combine(programFiles, "ExitLag");
-                    if (Directory.Exists(guess)) dialog.InitialDirectory = guess;
-                    if (dialog.ShowDialog() != DialogResult.OK) return null;
-                    target = dialog.FileName;
-                }
-            }
-
-            if (Directory.Exists(target))
-            {
-                string candidate = Path.Combine(target, "ExitLag.exe");
-                if (File.Exists(candidate)) return candidate;
-                Err("ExitLag.exe not found in " + target);
-                return null;
-            }
-            if (!File.Exists(target)) { Err("path not found: " + target); return null; }
-            return target;
-        }
-
-        private static void KillExitLag()
-        {
-            int count = 0;
-            foreach (Process process in Process.GetProcessesByName("ExitLag"))
-            {
-                try { process.Kill(); process.WaitForExit(4000); count++; }
-                catch { }
-            }
-            if (count > 0)
-            {
-                Thread.Sleep(600);
-                Ok("stopped " + count + " running ExitLag process(es)");
-            }
-        }
-
-        private static void ApplyRegistry(Profile profile, Backup backup)
-        {
-            BiosProfile bios = profile.Bios;
-            var items = new List<RegItem>();
-            items.Add(new RegItem(@"HKLM\SOFTWARE\Microsoft\Cryptography", "MachineGuid", RegistryValueKind.String, profile.MachineGuid));
-            items.Add(new RegItem(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductId", RegistryValueKind.String, profile.ProductId));
-            items.Add(new RegItem(@"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "InstallDate", RegistryValueKind.DWord, profile.InstallDate));
-
-            string hardwareBios = @"HKLM\HARDWARE\DESCRIPTION\System\BIOS";
-            items.Add(new RegItem(hardwareBios, "SystemManufacturer", RegistryValueKind.String, bios.SystemManufacturer));
-            items.Add(new RegItem(hardwareBios, "SystemProductName", RegistryValueKind.String, bios.SystemProductName));
-            items.Add(new RegItem(hardwareBios, "SystemVersion", RegistryValueKind.String, bios.SystemVersion));
-            items.Add(new RegItem(hardwareBios, "SystemSerialNumber", RegistryValueKind.String, bios.SystemSerialNumber));
-            items.Add(new RegItem(hardwareBios, "SystemSKU", RegistryValueKind.String, bios.SystemSku));
-            items.Add(new RegItem(hardwareBios, "SystemFamily", RegistryValueKind.String, bios.SystemFamily));
-            items.Add(new RegItem(hardwareBios, "BaseBoardManufacturer", RegistryValueKind.String, bios.BoardManufacturer));
-            items.Add(new RegItem(hardwareBios, "BaseBoardProduct", RegistryValueKind.String, bios.BoardProduct));
-            items.Add(new RegItem(hardwareBios, "BaseBoardSerialNumber", RegistryValueKind.String, bios.BoardSerialNumber));
-            items.Add(new RegItem(hardwareBios, "BIOSVendor", RegistryValueKind.String, bios.BiosVendor));
-            items.Add(new RegItem(hardwareBios, "BIOSVersion", RegistryValueKind.String, bios.BiosVersion));
-            items.Add(new RegItem(hardwareBios, "BIOSReleaseDate", RegistryValueKind.String, bios.BiosReleaseDate));
-            items.Add(new RegItem(@"HKLM\HARDWARE\DESCRIPTION\System", "SystemBiosVersion", RegistryValueKind.MultiString, bios.BiosVersionList));
-            items.Add(new RegItem(@"HKLM\HARDWARE\DESCRIPTION\System", "SystemBiosDate", RegistryValueKind.String, bios.BiosReleaseDate));
-
-            string systemInformation = @"HKLM\SYSTEM\CurrentControlSet\Control\SystemInformation";
-            items.Add(new RegItem(systemInformation, "SystemManufacturer", RegistryValueKind.String, bios.SystemManufacturer));
-            items.Add(new RegItem(systemInformation, "SystemProductName", RegistryValueKind.String, bios.SystemProductName));
-            items.Add(new RegItem(systemInformation, "SystemVersion", RegistryValueKind.String, bios.SystemVersion));
-            items.Add(new RegItem(systemInformation, "SystemSerialNumber", RegistryValueKind.String, bios.SystemSerialNumber));
-            items.Add(new RegItem(systemInformation, "SystemSKU", RegistryValueKind.String, bios.SystemSku));
-            items.Add(new RegItem(systemInformation, "SystemFamily", RegistryValueKind.String, bios.SystemFamily));
-            items.Add(new RegItem(systemInformation, "BaseBoardManufacturer", RegistryValueKind.String, bios.BoardManufacturer));
-            items.Add(new RegItem(systemInformation, "BaseBoardProduct", RegistryValueKind.String, bios.BoardProduct));
-            items.Add(new RegItem(systemInformation, "BaseBoardSerialNumber", RegistryValueKind.String, bios.BoardSerialNumber));
-            items.Add(new RegItem(systemInformation, "BIOSVersion", RegistryValueKind.String, bios.BiosVersion));
-            items.Add(new RegItem(systemInformation, "BIOSReleaseDate", RegistryValueKind.String, bios.BiosReleaseDate));
-
-            foreach (RegItem item in items)
-            {
-                try
-                {
-                    if (RegEquals(item.Path, item.Name, item.Value))
-                    {
-                        Note(item.Name + " unchanged");
-                        continue;
-                    }
-                    RecordBackup(backup, item.Path, item.Name);
-                    SetReg(item.Path, item.Name, item.Value, item.Kind);
-                    Ok(item.Name + " = " + DescribeValue(item.Value));
-                }
-                catch (Exception ex)
-                {
-                    Warn(item.Name + " failed: " + ex.Message);
-                }
-            }
-        }
-
-        private sealed class RegItem
-        {
-            public readonly string Path;
-            public readonly string Name;
-            public readonly RegistryValueKind Kind;
-            public readonly object Value;
-
-            public RegItem(string path, string name, RegistryValueKind kind, object value)
-            {
-                Path = path;
-                Name = name;
-                Kind = kind;
-                Value = value;
-            }
-        }
-
-        private static void ApplySmbios(Profile profile, Backup backup)
-        {
-            try
-            {
-                byte[] blob = ReadSmbiosBlob();
-                if (blob == null) { Warn("SMBiosData not found, skipping"); return; }
-
-                if (backup.SmbiosBlob == null)
-                {
-                    backup.SmbiosBlob = blob;
-                    SaveBackup(backup);
-                }
-
-                byte[] patched = (byte[])blob.Clone();
-                if (!Native.PatchSmbiosUuid(patched, profile.SmbiosUuid))
-                {
-                    Warn("type 1 structure not found, skipping");
-                    return;
-                }
-
-                WriteSmbiosBlob(patched);
-                Ok("uuid " + Hex(profile.SmbiosUuid));
-                Note("the WMI cache can hold the old copy until the machine reboots");
-            }
-            catch (Exception ex)
-            {
-                Warn("smbios patch skipped: " + ex.Message);
-            }
-        }
-
-        private static byte[] ReadSmbiosBlob()
-        {
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
-                @"SYSTEM\CurrentControlSet\Services\mssmbios\Data", false))
-            {
-                if (key == null) return null;
-                return key.GetValue("SMBiosData") as byte[];
-            }
-        }
-
-        private static void WriteSmbiosBlob(byte[] blob)
-        {
-            using (RegistryKey key = Registry.LocalMachine.OpenSubKey(
-                @"SYSTEM\CurrentControlSet\Services\mssmbios\Data", true))
-            {
-                if (key == null) throw new IOException("mssmbios data key not writable");
-                key.SetValue("SMBiosData", blob, RegistryValueKind.Binary);
-            }
-        }
-
-        private static void ApplyVolume(Profile profile, Backup backup, string exe)
-        {
-            string root = Path.GetPathRoot(exe);
-            if (string.IsNullOrEmpty(root)) { Warn("cannot resolve volume for " + exe); return; }
-            string drive = root.TrimEnd('\\');
-
-            ulong serial;
-            if (!ulong.TryParse(profile.VolumeSerial64, NumberStyles.HexNumber,
-                                CultureInfo.InvariantCulture, out serial))
-            {
-                Warn("stored volume serial is malformed");
-                return;
-            }
-
-            try
-            {
-                ulong previous = Native.ReadBootSerial(drive);
-                if (backup.VolumeDrive == null)
-                {
-                    backup.VolumeDrive = drive;
-                    backup.VolumeSerial = previous;
-                    SaveBackup(backup);
-                }
-
-                string access;
-                ulong oldRead = Native.WriteBootSerial(drive, serial, out access);
-                Ok(drive + " boot serial "
-                    + (oldRead & 0xFFFFFFFFUL).ToString("X8") + " -> "
-                    + (serial & 0xFFFFFFFFUL).ToString("X8")
-                    + " (" + access + ")");
-
-                Thread.Sleep(700);
-                try
-                {
-                    string live = Native.ReadApiSerial(drive);
-                    string expected = (serial & 0xFFFFFFFFUL).ToString("X8");
-                    if (string.Equals(live, expected, StringComparison.OrdinalIgnoreCase))
-                        Ok(drive + " reports " + live + " live");
-                    else
-                        Note(drive + " still reports " + live + ", reboot to remount");
-                }
-                catch
-                {
-                    Note("live serial read failed after dismount, reboot to remount");
-                }
-            }
-            catch (Exception ex)
-            {
-                Warn("volume serial skipped: " + ex.Message);
-                Note("the system volume is usually locked while Windows runs; use -skipvolume or target a data volume");
-            }
-        }
-
-        private static void ApplyNetwork(Profile profile, Backup backup)
-        {
-            List<NetworkInterface> adapters = PhysicalAdapters();
-            if (adapters.Count == 0) { Warn("no physical adapters are up"); return; }
-
-            foreach (NetworkInterface adapter in adapters)
-            {
-                string guid = adapter.Id;
-                MacEntry entry = null;
-                foreach (MacEntry candidate in profile.Macs)
-                {
-                    if (string.Equals(candidate.AdapterGuid, guid, StringComparison.OrdinalIgnoreCase))
-                    { entry = candidate; break; }
-                }
-
-                if (entry == null)
-                {
-                    entry = new MacEntry
-                    {
-                        AdapterGuid = guid,
-                        AdapterName = adapter.Name,
-                        Mac = NewMac(),
-                        OriginalMac = FormatMac(adapter.GetPhysicalAddress())
-                    };
-                    profile.Macs.Add(entry);
-                }
-                else if (string.IsNullOrEmpty(entry.Mac))
-                {
-                    entry.Mac = NewMac();
-                    entry.AdapterName = adapter.Name;
-                }
-
-                try
-                {
-                    string classKey = FindAdapterClassKey(guid);
-                    if (classKey == null)
-                    {
-                        Warn(adapter.Name + ": no driver class key, skipped");
-                        continue;
-                    }
-
-                    string hex = entry.Mac.Replace(":", "").Replace("-", "").ToUpperInvariant();
-                    object current = GetRegValue(classKey, "NetworkAddress");
-                    if (current == null || !string.Equals(Convert.ToString(current),
-                                                           hex, StringComparison.OrdinalIgnoreCase))
-                    {
-                        RecordBackup(backup, classKey, "NetworkAddress");
-                        SetReg(classKey, "NetworkAddress", hex, RegistryValueKind.String);
-                    }
-
-                    RunTool("netsh", "interface set interface name=\"" + adapter.Name + "\" admin=disabled");
-                    Thread.Sleep(1200);
-                    RunTool("netsh", "interface set interface name=\"" + adapter.Name + "\" admin=enabled");
-                    Thread.Sleep(2500);
-                    EnsureAdapterUp(adapter.Name, guid);
-
-                    string live = LiveMacByGuid(guid);
-                    if (string.Equals(live, entry.Mac, StringComparison.OrdinalIgnoreCase))
-                        Ok(adapter.Name + " -> " + entry.Mac);
-                    else
-                        Note(adapter.Name + " -> " + entry.Mac + " (live " + live + ", driver may ignore override)");
-                }
-                catch (Exception ex)
-                {
-                    Warn(adapter.Name + " failed: " + ex.Message);
-                }
-            }
-        }
-
-        private static List<NetworkInterface> PhysicalAdapters()
-        {
-            var result = new List<NetworkInterface>();
-            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (adapter.OperationalStatus != OperationalStatus.Up) continue;
-                if (adapter.NetworkInterfaceType != NetworkInterfaceType.Ethernet
-                    && adapter.NetworkInterfaceType != NetworkInterfaceType.Wireless80211) continue;
-
-                string description = (adapter.Description ?? "").ToLowerInvariant();
-                if (description.Contains("virtual") || description.Contains("vmware")
-                    || description.Contains("hyper-v") || description.Contains("tap-")
-                    || description.Contains("vpn") || description.Contains("loopback")
-                    || description.Contains("bluetooth") || description.Contains("wsl")
-                    || description.Contains("docker") || description.Contains("wi-fi direct")
-                    || description.Contains("microsoft wi-fi")) continue;
-
-                try
-                {
-                    if (adapter.GetPhysicalAddress().GetAddressBytes().Length != 6) continue;
-                }
-                catch { continue; }
-
-                result.Add(adapter);
-            }
-            return result;
-        }
-
-        private static string FindAdapterClassKey(string guid)
-        {
-            const string classRoot = @"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
-            using (RegistryKey root = Registry.LocalMachine.OpenSubKey(classRoot, false))
-            {
-                if (root == null) return null;
-                foreach (string name in root.GetSubKeyNames())
-                {
-                    if (name.Length != 4) continue;
-                    bool digits = true;
-                    foreach (char c in name) if (!char.IsDigit(c)) { digits = false; break; }
-                    if (!digits) continue;
-
-                    using (RegistryKey key = root.OpenSubKey(name, false))
-                    {
-                        if (key == null) continue;
-                        string instance = key.GetValue("NetCfgInstanceId") as string;
-                        if (string.Equals(instance, guid, StringComparison.OrdinalIgnoreCase))
-                            return @"HKLM\SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}\" + name;
-                    }
-                }
-            }
-            return null;
-        }
-
-        private static string LiveMacByGuid(string guid)
-        {
-            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (string.Equals(adapter.Id, guid, StringComparison.OrdinalIgnoreCase))
-                    return FormatMac(adapter.GetPhysicalAddress());
-            }
-            return "?";
-        }
-
-        private static bool IsAdapterUp(string guid)
-        {
-            foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
-            {
-                if (!string.Equals(adapter.Id, guid, StringComparison.OrdinalIgnoreCase)) continue;
-                return adapter.OperationalStatus == OperationalStatus.Up;
-            }
-            return false;
-        }
-
-        // If netsh left the adapter disabled, force it back up with the NetAdapter
-        // cmdlets before anything else touches the machine.
-        private static void EnsureAdapterUp(string name, string guid)
-        {
-            if (IsAdapterUp(guid)) return;
-            string escaped = name.Replace("'", "''");
-            RunTool("powershell.exe", "-NoProfile -ExecutionPolicy Bypass -Command \"Enable-NetAdapter -Name '"
-                + escaped + "' -Confirm:$false\"");
-            Thread.Sleep(2500);
-            if (IsAdapterUp(guid)) Note(name + " re-enabled via NetAdapter fallback");
-            else Warn(name + " is still down, run: Enable-NetAdapter -Name \"" + name + "\"");
-        }
-
-        // --- exitlag state --------------------------------------------------
-
-        private static void ClearState(string exe)
-        {
-            string installDir = Path.GetDirectoryName(exe);
-            string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss", CultureInfo.InvariantCulture);
-            string backupDir = Path.Combine(_baseDir, "backup", "exitlag-" + stamp);
-            var manifest = new StringBuilder();
-            bool anything = false;
-
-            string[] roots = new string[]
-            {
-                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData)
-            };
-
-            foreach (string root in roots)
-            {
-                if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
-                foreach (string directory in Directory.GetDirectories(root))
-                {
-                    string leaf = Path.GetFileName(directory);
-                    if (leaf == null || !leaf.StartsWith("exitlag", StringComparison.OrdinalIgnoreCase)) continue;
-
-                    string destination = Path.Combine(backupDir, leaf);
-                    try
-                    {
-                        CopyDirectory(directory, destination);
-                    }
-                    catch (Exception ex)
-                    {
-                        Warn("backup failed for " + directory + ": " + ex.Message);
-                        continue;
-                    }
-
-                    manifest.AppendLine("app|" + Enc(directory) + "|" + Enc(destination));
-                    Ok("backed up " + directory);
-                    anything = true;
-
-                    foreach (string file in Directory.GetFiles(directory, "*", SearchOption.AllDirectories))
-                    {
-                        string name = Path.GetFileName(file);
-                        if (!IdentityFileRegex.IsMatch(name)) continue;
-                        try
-                        {
-                            File.Delete(file);
-                            Note("removed " + file);
-                        }
-                        catch (Exception ex)
-                        {
-                            Warn("could not remove " + name + ": " + ex.Message);
-                        }
-                    }
-                }
-            }
-
-            foreach (string key in new string[]
-            {
-                @"HKCU\Software\ExitLag"
-            })
-            {
-                if (!RegistryKeyExists(key)) continue;
-
-                Directory.CreateDirectory(backupDir);
-                string regFile = Path.Combine(backupDir,
-                    key.Replace('\\', '_').Replace(':', '_') + ".reg");
-                RunTool("reg.exe", "export \"" + key + "\" \"" + regFile + "\" /y");
-                if (File.Exists(regFile))
-                {
-                    manifest.AppendLine("reg|" + Enc(regFile));
-                    anything = true;
-                }
-
-                DeleteRegistryTree(key);
-                Ok("removed " + key);
-            }
-
-            if (!string.IsNullOrEmpty(installDir) && Directory.Exists(installDir))
-            {
-                foreach (string file in Directory.GetFiles(installDir))
-                {
-                    string name = Path.GetFileName(file);
-                    if (name == null) continue;
-                    if (name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                        || name.EndsWith(".dll", StringComparison.OrdinalIgnoreCase)) continue;
-                    if (!Regex.IsMatch(name, @"device|hwid|machine|fingerprint|trial|\.lic$",
-                                       RegexOptions.IgnoreCase)) continue;
-
-                    Directory.CreateDirectory(backupDir);
-                    try { File.Copy(file, Path.Combine(backupDir, name), true); }
-                    catch { }
-                    try
-                    {
-                        File.Delete(file);
-                        Note("removed " + name);
-                        anything = true;
-                    }
-                    catch { }
-                }
-            }
-
-            // ExitLag keeps the encrypted auth token (and the account email) in
-            // %LOCALAPPDATA%\ExitLag\storage.db. Default build preserves it so the
-            // account stays logged in across a hardware reset; -wipestate drops it.
-            if (_opts.WipeState)
-            {
-                string database = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-                    "ExitLag", "storage.db");
-                if (File.Exists(database))
-                {
-                    try
-                    {
-                        BackupFile(database, backupDir, manifest);
-                        anything = true;
-                    }
-                    catch (Exception ex)
-                    {
-                        Warn("could not wipe storage.db: " + ex.Message);
-                    }
-                }
-            }
-
-            if (anything)
-            {
-                Directory.CreateDirectory(backupDir);
-                File.WriteAllText(Path.Combine(backupDir, "restore.txt"), manifest.ToString(), Encoding.UTF8);
-                Ok("state backed up to " + backupDir);
-            }
-            else
-            {
-                Note("no ExitLag state found to clear");
-            }
-        }
-
-        private static bool RegistryKeyExists(string path)
-        {
-            string subKey;
-            RegistryKey root = RootFor(path, out subKey);
-            using (RegistryKey key = root.OpenSubKey(subKey, false)) return key != null;
-        }
-
-        private static void DeleteRegistryTree(string path)
-        {
-            string subKey;
-            RegistryKey root = RootFor(path, out subKey);
-            if (path.StartsWith("HKCU", StringComparison.OrdinalIgnoreCase))
-                Registry.CurrentUser.DeleteSubKeyTree(subKey, false);
-            else
-                Registry.LocalMachine.DeleteSubKeyTree(subKey, false);
-        }
-
-        private static void RestoreState()
-        {
-            string root = Path.Combine(_baseDir, "backup");
-            if (!Directory.Exists(root)) return;
-
-            string[] directories = Directory.GetDirectories(root);
-            if (directories.Length == 0) return;
-            Array.Sort(directories);
-            string latest = directories[directories.Length - 1];
-            string manifestPath = Path.Combine(latest, "restore.txt");
-            if (!File.Exists(manifestPath)) return;
-
-            foreach (string line in File.ReadAllLines(manifestPath))
-            {
-                if (line.StartsWith("app|"))
-                {
-                    string[] parts = line.Split('|');
-                    if (parts.Length < 3) continue;
-                    string original = Dec(parts[1]);
-                    string saved = Dec(parts[2]);
-                    if (!Directory.Exists(saved)) continue;
-                    try
-                    {
-                        CopyDirectory(saved, original);
-                        Ok("app data restored: " + original);
-                    }
-                    catch (Exception ex)
-                    {
-                        Warn("app data restore failed: " + ex.Message);
-                    }
-                }
-                else if (line.StartsWith("reg|"))
-                {
-                    string[] parts = line.Split('|');
-                    if (parts.Length < 2) continue;
-                    string regFile = Dec(parts[1]);
-                    if (!File.Exists(regFile)) continue;
-                    RunTool("reg.exe", "import \"" + regFile + "\"");
-                    Ok("hive restored: " + Path.GetFileName(regFile));
-                }
-                else if (line.StartsWith("file|"))
-                {
-                    string[] parts = line.Split('|');
-                    if (parts.Length < 3) continue;
-                    string original = Dec(parts[1]);
-                    string saved = Dec(parts[2]);
-                    if (!File.Exists(saved)) continue;
-                    try
-                    {
-                        Directory.CreateDirectory(Path.GetDirectoryName(original));
-                        File.Copy(saved, original, true);
-                        Ok("file restored: " + original);
-                    }
-                    catch (Exception ex)
-                    {
-                        Warn("file restore failed: " + ex.Message);
-                    }
-                }
-            }
-        }
-
-        // --- restore --------------------------------------------------------
-
-        private static void Restore()
-        {
-            Step("restore");
-
-            Backup backup = LoadBackup();
-
-            if (backup.VolumeDrive != null)
-            {
-                try
-                {
-                    string access;
-                    Native.WriteBootSerial(backup.VolumeDrive, backup.VolumeSerial, out access);
-                    Ok("volume " + backup.VolumeDrive + " serial restored");
-                }
-                catch (Exception ex)
-                {
-                    Warn("volume restore failed: " + ex.Message);
-                }
-            }
-            else Note("no volume backup");
-
-            if (backup.SmbiosBlob != null)
-            {
-                try
-                {
-                    WriteSmbiosBlob(backup.SmbiosBlob);
-                    Ok("SMBiosData restored");
-                }
-                catch (Exception ex)
-                {
-                    Warn("smbios restore failed: " + ex.Message);
-                }
-            }
-
-            if (backup.Registry.Count == 0) Note("no registry backup");
-            foreach (RegBackup entry in backup.Registry)
-            {
-                try
-                {
-                    if (entry.Existed)
-                    {
-                        object value = DecodeRegPayload(entry.Kind, entry.Payload);
-                        RegistryValueKind kind = (RegistryValueKind)Enum.Parse(typeof(RegistryValueKind), entry.Kind);
-                        SetReg(entry.Path, entry.Name, value, kind);
-                        Ok("restored " + entry.Name);
-                    }
-                    else
-                    {
-                        DeleteRegValue(entry.Path, entry.Name);
-                        Ok("removed " + entry.Name);
-                    }
-                }
-                catch (Exception ex)
-                {
-                    Warn("restore failed for " + entry.Name + ": " + ex.Message);
-                }
-            }
-
-            foreach (NetworkInterface adapter in PhysicalAdapters())
-            {
-                try
-                {
-                    RunTool("netsh", "interface set interface name=\"" + adapter.Name + "\" admin=disabled");
-                    Thread.Sleep(800);
-                    RunTool("netsh", "interface set interface name=\"" + adapter.Name + "\" admin=enabled");
-                    Thread.Sleep(1200);
-                    EnsureAdapterUp(adapter.Name, adapter.Id);
-                }
-                catch { }
-            }
-
-            RestoreState();
-
-            Console.WriteLine();
-            Ok("restore complete");
-            Note("reboot to repopulate volatile HARDWARE keys and the mounted volume cache");
-        }
-
-        // --- inspect --------------------------------------------------------
-
-        private static void Verify()
-        {
-            Step("live values");
-
-            string machineGuid = Convert.ToString(GetRegValue(
-                @"HKLM\SOFTWARE\Microsoft\Cryptography", "MachineGuid"));
-            string productId = Convert.ToString(GetRegValue(
-                @"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion", "ProductId"));
-            string biosSerial = Convert.ToString(GetRegValue(
-                @"HKLM\HARDWARE\DESCRIPTION\System\BIOS", "SystemSerialNumber"));
-
-            byte[] blob = ReadSmbiosBlob();
-            byte[] uuid = null;
-            if (blob != null) Native.TryGetSmbiosUuid(blob, out uuid);
-
-            Console.WriteLine("  machine guid : " + machineGuid);
-            Console.WriteLine("  product id   : " + productId);
-            Console.WriteLine("  bios serial  : " + biosSerial);
-            Console.WriteLine("  smbios uuid  : " + (uuid != null ? Hex(uuid) : "?"));
-
-            foreach (DriveInfo drive in DriveInfo.GetDrives())
-            {
-                if (drive.DriveType != DriveType.Fixed || !drive.IsReady) continue;
-                string letter = drive.Name.TrimEnd('\\');
-                try
-                {
-                    string serial = Native.ReadApiSerial(letter);
-                    Console.WriteLine("  volume " + letter.PadRight(5) + " : " + serial);
-                }
-                catch { Console.WriteLine("  volume " + letter.PadRight(5) + " : ?"); }
-            }
-
-            foreach (NetworkInterface adapter in PhysicalAdapters())
-            {
-                Console.WriteLine("  nic " + adapter.Name.PadRight(18) + " : "
-                    + FormatMac(adapter.GetPhysicalAddress()));
-            }
-
-            Profile profile = LoadProfile();
-            Console.WriteLine();
-            if (profile == null)
-            {
-                Warn("no stored identity yet");
-                return;
-            }
-
-            Step("expected");
-            Console.WriteLine("  machine guid : " + profile.MachineGuid);
-            Console.WriteLine("  product id   : " + profile.ProductId);
-            Console.WriteLine("  bios serial  : " + profile.Bios.SystemSerialNumber);
-            Console.WriteLine("  smbios uuid  : " + Hex(profile.SmbiosUuid));
-            Console.WriteLine("  volume       : " + profile.VolumeSerial64);
-            foreach (MacEntry mac in profile.Macs)
-                Console.WriteLine("  nic " + (mac.AdapterName ?? "?").PadRight(18) + " : " + mac.Mac);
-            Console.WriteLine();
-            Ok("profile " + ProfileHash(profile));
-        }
-
-        private static void ShowProfile()
-        {
-            Profile profile = LoadProfile();
-            if (profile == null)
-            {
-                Warn("no identity stored yet");
-            }
-            else
-            {
-                Step("identity " + ProfileHash(profile));
-                Console.WriteLine("  created      : " + profile.Created);
-                Console.WriteLine("  machine guid : " + profile.MachineGuid);
-                Console.WriteLine("  product id   : " + profile.ProductId);
-                Console.WriteLine("  install date : " + profile.InstallDate);
-                Console.WriteLine("  volume       : " + profile.VolumeSerial64);
-                Console.WriteLine("  smbios uuid  : " + Hex(profile.SmbiosUuid));
-                Console.WriteLine("  bios vendor  : " + profile.Bios.BiosVendor);
-                Console.WriteLine("  bios version : " + profile.Bios.BiosVersion);
-                Console.WriteLine("  board        : " + profile.Bios.BoardManufacturer + " " + profile.Bios.BoardProduct);
-                Console.WriteLine("  serial       : " + profile.Bios.SystemSerialNumber);
-                foreach (MacEntry mac in profile.Macs)
-                    Console.WriteLine("  nic          : " + mac.AdapterName + " = " + mac.Mac);
-            }
-
-            Console.WriteLine();
-            if (!File.Exists(_backupPath))
-            {
-                Note("no backup yet");
-                return;
-            }
-
-            Backup backup = LoadBackup();
-            Step("backup manifest");
-            Console.WriteLine("  created      : " + backup.Created);
-            Console.WriteLine("  registry     : " + backup.Registry.Count + " values");
-            Console.WriteLine("  smbios       : " + (backup.SmbiosBlob != null ? "saved" : "none"));
-            Console.WriteLine("  volume       : " + (backup.VolumeDrive != null
-                ? backup.VolumeDrive + " " + backup.VolumeSerial.ToString("X16") : "none"));
-            Console.WriteLine();
-            Note("store: " + _baseDir);
-        }
-
-        // --- launch ---------------------------------------------------------
-
-        private static void Launch(string exe)
-        {
-            try
-            {
-                if (!_opts.ElevatedLaunch)
-                {
-                    var shell = new ProcessStartInfo();
-                    shell.FileName = "explorer.exe";
-                    shell.Arguments = "\"" + exe + "\"";
-                    shell.UseShellExecute = true;
-                    Process.Start(shell);
-                    Ok("launched at user integrity: " + exe);
-                    return;
-                }
-            }
-            catch { }
-
-            var direct = new ProcessStartInfo();
-            direct.FileName = exe;
-            direct.WorkingDirectory = Path.GetDirectoryName(exe);
-            direct.UseShellExecute = true;
-            Process.Start(direct);
-            Ok("launched: " + exe);
-        }
-
-        // --- shell helpers --------------------------------------------------
-
-        private static void CopyDirectory(string source, string destination)
-        {
-            Directory.CreateDirectory(destination);
-            foreach (string file in Directory.GetFiles(source))
-                File.Copy(file, Path.Combine(destination, Path.GetFileName(file)), true);
-            foreach (string directory in Directory.GetDirectories(source))
-                CopyDirectory(directory, Path.Combine(destination, Path.GetFileName(directory)));
-        }
-
-        private static void BackupFile(string file, string backupDir, StringBuilder manifest)
-        {
-            Directory.CreateDirectory(backupDir);
-            string destination = Path.Combine(backupDir, Path.GetFileName(file));
-            File.Copy(file, destination, true);
-            manifest.AppendLine("file|" + Enc(file) + "|" + Enc(destination));
-            File.Delete(file);
-            Note("removed " + file);
-        }
-
-        private static int RunTool(string file, string arguments)
-        {
-            try
-            {
-                var start = new ProcessStartInfo(file, arguments);
-                start.UseShellExecute = false;
-                start.CreateNoWindow = true;
-                start.RedirectStandardOutput = true;
-                start.RedirectStandardError = true;
-                using (Process process = Process.Start(start))
-                {
-                    if (process == null) return -1;
-                    process.StandardOutput.ReadToEnd();
-                    process.StandardError.ReadToEnd();
-                    if (!process.WaitForExit(20000))
-                    {
-                        try { process.Kill(); } catch { }
-                        return -1;
-                    }
-                    return process.ExitCode;
-                }
-            }
-            catch { return -1; }
+            Console.WriteLine("  run as administrator, x64 build");
         }
     }
 }
