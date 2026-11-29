@@ -96,6 +96,13 @@ below):
    the hook fired. The cursor now lives in a pushed/restored `r12`
    (`mov r12, rax` staging, `mov [r12], r9b` / `inc r12` in the loop),
    ABI-safe on both hook bodies.
+7. **Elevation is checked before anything else touches the system.** A
+   non-elevated run used to wipe the identity, launch ExitLag, and only
+   then fail at `OpenProcess` (error 5) — leaving an unpatched client
+   running behind a wiped identity. It now refuses up front (exit 3,
+   `-emit` still allowed) with the run-as-administrator instruction.
+   The ExitLag client runs elevated because it loads a driver; the
+   patcher needs the same token to open it.
 
 ## Offline live test (runs on a Linux bench)
 

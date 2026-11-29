@@ -131,6 +131,11 @@ FIXES (latest pass)
    mix output and would crash the live client the moment the hook fired.
    The cursor now lives in a pushed/restored r12 (mov r12, rax staging,
    mov [r12], r9b / inc r12).
+7. Elevation is checked BEFORE anything else touches the system: a
+   non-elevated run used to wipe the identity, launch ExitLag, and only
+   then fail at OpenProcess (5) - leaving an unpatched client running
+   behind a wiped identity. It now refuses up front (exit 3, -emit still
+   allowed) with the run-as-administrator instruction.
 
 A full offline integration rig now runs the patcher against synthetic
 x64 PE targets (real headers/imports/prologues) through a win32 emulator,

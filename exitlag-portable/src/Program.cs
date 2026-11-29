@@ -1778,6 +1778,26 @@ namespace ExitLagPatch
             }
 
             string mode = _opts.Mode;
+
+            // Fail fast when not elevated: everything except -emit needs an
+            // admin token, and finding that out AFTER the wipe/launch leaves
+            // an unpatched client running behind a wiped identity.
+            if (mode != "emit" && Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                try
+                {
+                    if (!IsElevated())
+                    {
+                        Log.Fail("not elevated - right-click ExitLagPatch.exe -> 'Run as administrator'");
+                        Log.Info("the ExitLag client runs elevated (it loads a driver),");
+                        Log.Info("so the patcher needs the same token to open it.");
+                        Pause();
+                        return 3;
+                    }
+                }
+                catch (Exception) { /* identity unavailable here - OpenProcess reports it */ }
+            }
+
             try
             {
                 if (mode == "wipe")
@@ -2052,6 +2072,18 @@ namespace ExitLagPatch
                 }
             }
             return options;
+        }
+
+        // Admin-token check for the fail-fast elevation gate. Only called on
+        // Windows; on the Linux verification bench the gate is skipped.
+        private static bool IsElevated()
+        {
+            WindowsIdentity identity = WindowsIdentity.GetCurrent();
+            try
+            {
+                return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+            }
+            finally { identity.Dispose(); }
         }
 
         private static ulong ParseHex(string text, ulong fallback)
