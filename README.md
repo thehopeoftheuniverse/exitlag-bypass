@@ -106,26 +106,34 @@ below):
 
 ## Offline live test (runs on a Linux bench)
 
-A full integration rig now exists alongside the tooling:
+A full integration rig exists alongside the tooling, and it models the
+real client's lazy-load behavior:
 
-- two structurally-real x64 PE images (real DOS/PE32+ headers, real import
-  descriptors, hint/name tables and IAT slots; the exact StartOptions
-  call-site pattern; the exact libexitlag prologues and the padded getter)
+- two structurally-real x64 PE images (real DOS/PE32+ headers, import
+  descriptors, hint/name tables, IAT slots — including LoadLibraryW/ExW
+  imports; the exact StartOptions call-site pattern; the exact libexitlag
+  prologues and the padded getter), with the identity library **absent
+  from the module list until the harness plays the login click**
 - a win32 emulator (.so) that backs the patcher's `kernel32`/`advapi32`
   P/Invokes with a fixed RWX arena, handed over through a
   `DllImportResolver` — the patcher's own code does the scanning, import
   walking, trampoline emission and site patching against genuine PE bytes
+- a handshake stage: the loader wrapper is called with the module name,
+  registers the module, freezes on the go flag while the patcher lands
+  the identity hooks, then returns the handle — every step asserted
 - a native-execution stage: the patched shellcode runs on the host CPU
   under the win64 ABI (ctx thunk), and every functional effect is asserted
 
-Last run: **26/26 green** — site jmp and IAT slot patches verified in the
-arena; StartOptions fields scrambled as wide hex and reseeded per run; the
-seven narrow `std::string` hwid fields scrambled as 32-char hex, pairwise
-distinct, byte-identical between `API::start` and `API::login_again`;
-`get_user_hwid` returns `this+0x50` with its string scrambled and
-byte-equal to protobuf field 1 (the per-launch seedSlot consistency); the
-adapter wrapper scrambles the MAC at `+0x4C` with the locally-administered
-bit set while leaving `Flags`/`Mtu`/`IfType` untouched, filters `IfType<6`,
+Last run: **33/33 green** — the loader watch arms in the exe and hooks
+both loader slots; the identity is verified NOT armed pre-login; the
+simulated login lands all three identity hooks through the spin
+handshake (mailbox clean, handle returned); StartOptions fields scramble
+as wide hex and reseed per run; the seven narrow `std::string` hwid
+fields scramble as 32-char hex, pairwise distinct, byte-identical
+between `API::start` and `API::login_again`; `get_user_hwid` returns
+`this+0x50` with its string byte-equal to protobuf field 1; the adapter
+wrapper scrambles the MAC at `+0x4C` with the locally-administered bit
+set while leaving `Flags`/`Mtu`/`IfType` untouched, filters `IfType<6`,
 and re-randomizes per call; the concurrency stub reads `mov eax,n ; ret`.
 
 `exitlag-portable/ExitLagPatch.exe` was rebuilt from the fixed source

@@ -131,11 +131,41 @@ FIXES (latest pass)
    mix output and would crash the live client the moment the hook fired.
    The cursor now lives in a pushed/restored r12 (mov r12, rax staging,
    mov [r12], r9b / inc r12).
-7. Elevation is checked BEFORE anything else touches the system: a
+7. Elevation is checked before anything else touches the system: a
    non-elevated run used to wipe the identity, launch ExitLag, and only
    then fail at OpenProcess (5) - leaving an unpatched client running
    behind a wiped identity. It now refuses up front (exit 3, -emit still
    allowed) with the run-as-administrator instruction.
+
+LAZY LOAD (the big one, found on a real client run)
+---------------------------------------------------
+libexitlag.dll is NOT loaded at process start on the current client - it
+appears at login time. The old 15-second wait expired while the user was
+still creating the account, the identity hooks never armed, and the login
+went out with the real hwid: the server burned the new account's trial and
+showed "subscribe now". Fixed with a loader handshake:
+
+  - LoadLibraryW / LoadLibraryExW IAT slots in ExitLag.exe (and any
+    Qt*core.dll) are hooked with a name-matching wrapper.
+  - the moment the client loads libexitlag.dll, the wrapper signals a
+    mailbox and SPINS - the client thread is frozen inside LoadLibrary.
+  - the patcher sees the flag, lands the three identity hooks, then
+    releases the thread. Zero race: the client cannot touch libexitlag
+    code before it is patched.
+  - the patcher stays open watching ("LOG IN NOW"), re-arms on repeat
+    loads, and warns loudly if a differently-named *exitlag* module shows
+    up (rename detection; point -dll at it).
+  - a failed arm still releases the thread - login can never hang.
+  - -dll <name> overrides the module name to watch (default
+    libexitlag.dll).
+
+Also: _Thrd_hardware_concurrency is now searched across every loaded
+module when the exe does not import it directly.
+
+The offline integration rig grew the same shape: the fake client lazy-
+loads its identity library, the harness plays the login click, and the
+whole handshake is asserted before the shellcode effects are checked.
+Last run: 33/33 green.
 
 A full offline integration rig now runs the patcher against synthetic
 x64 PE targets (real headers/imports/prologues) through a win32 emulator,

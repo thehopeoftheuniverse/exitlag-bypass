@@ -56,6 +56,7 @@ namespace ExitLagPatch
         public bool NoWipe;
         public bool Quiet;
         public string DumpDir = "dump";
+        public string LibModule = "libexitlag.dll";
         public ulong RvaStart = 0x65B90;
         public ulong RvaLogin = 0x66200;
         public ulong RvaGetter = 0x0E370;
@@ -958,6 +959,90 @@ namespace ExitLagPatch
         }
 
         // -------------------------------------------------------------------
+        //  LoadLibraryW/LoadLibraryExW wrapper: when the requested module
+        //  matches the identity library, signal the patcher and spin on the
+        //  go flag until the identity hooks are in place - the client thread
+        //  can never touch libexitlag code before it is patched. Non-matching
+        //  loads pass straight through untouched.
+        //  win64 args: rcx = LPCWSTR filename (both loader entry points).
+        // -------------------------------------------------------------------
+        public static byte[] LoadLibHook(ulong realFunction, ulong nameAddress,
+                                         ulong goFlag, ulong loadedFlag)
+        {
+            var c = new Code();
+
+            c.E(0x53);                                      // push rbx
+            c.E(0x56);                                      // push rsi
+            c.E(0x48, 0x83, 0xEC, 0x28);                    // sub rsp, 0x28
+
+            c.E(0x48, 0x89, 0xCE);                          // mov rsi, rcx (name)
+
+            c.E(0x48, 0xB8); c.U64(realFunction);           // mov rax, real
+            c.E(0xFF, 0xD0);                                // call rax
+
+            c.E(0x48, 0x85, 0xC0);                          // test rax, rax
+            int jzDone = c.Length;
+            c.E(0x0F, 0x84); c.U32(0);                     // jz done (rel32)
+
+            c.E(0x49, 0x89, 0xC3);                          // mov r11, rax (handle)
+            c.E(0x48, 0xBB); c.U64(nameAddress);            // mov rbx, nameAddress
+
+            int cmpLoop = c.Length;
+            c.E(0x0F, 0xB7, 0x06);                          // movzx eax, word [rsi]
+            c.E(0x0F, 0xB7, 0x13);                          // movzx edx, word [rbx]
+            c.E(0x3C, 0x41);                                // cmp al, 'A'
+            c.E(0x72, 0x06);                                // jb n1 (skip cmp+ja+add = 2+2+2)
+            c.E(0x3C, 0x5A);                                // cmp al, 'Z'
+            c.E(0x77, 0x02);                                // ja n1 (skip add = 2)
+            c.E(0x04, 0x20);                                // add al, 0x20
+            c.E(0x80, 0xFA, 0x41);                          // cmp dl, 'A'  (3 bytes)
+            c.E(0x72, 0x08);                                // jb n2 (skip 3+2+3)
+            c.E(0x80, 0xFA, 0x5A);                          // cmp dl, 'Z'
+            c.E(0x77, 0x03);                                // ja n2 (skip add = 3)
+            c.E(0x80, 0xC2, 0x20);                          // add dl, 0x20
+            c.E(0x38, 0xD0);                                // cmp al, dl
+            int jneNoMatch = c.Length; c.E(0x75, 0x00);     // jne noMatch
+            c.E(0x84, 0xC0);                                // test al, al
+            int jeMatch = c.Length; c.E(0x74, 0x00);        // je match (both NUL)
+            c.E(0x48, 0x83, 0xC6, 0x02);                    // add rsi, 2
+            c.E(0x48, 0x83, 0xC3, 0x02);                    // add rbx, 2
+            int jmpCmp = c.Length; c.E(0xEB, 0x00);         // jmp cmpLoop
+
+            int noMatch = c.Length;
+            c.E(0xEB, 0x00);                                // jmp done
+
+            int match = c.Length;
+            c.E(0x48, 0xB9); c.U64(loadedFlag);            // mov rcx, loadedFlagAddr
+            c.E(0x48, 0xC7, 0x01, 0x01, 0x00, 0x00, 0x00);  // mov qword [rcx], 1
+            c.E(0x48, 0xB9); c.U64(goFlag);                 // mov rcx, goFlagAddr
+            int spin = c.Length;
+            c.E(0x48, 0x83, 0x39, 0x00);                    // cmp qword [rcx], 0
+            int jnePass = c.Length; c.E(0x75, 0x00);        // jne pass
+            c.E(0xF3, 0x90);                                // pause
+            int jmpSpin = c.Length; c.E(0xEB, 0x00);        // jmp spin
+
+            int pass = c.Length;
+            c.E(0x48, 0x83, 0x21, 0x00);                    // and qword [rcx], 0
+
+            int done = c.Length;
+            c.E(0x4C, 0x89, 0xD8);                          // mov rax, r11 (handle)
+            c.E(0x48, 0x83, 0xC4, 0x28);                    // add rsp, 0x28
+            c.E(0x5E);                                      // pop rsi
+            c.E(0x5B);                                      // pop rbx
+            c.E(0xC3);                                      // ret
+
+            c.Set32(jzDone + 2, done - (jzDone + 6));
+            c.Set8(jneNoMatch + 1, (byte)(sbyte)(noMatch - (jneNoMatch + 2)));
+            c.Set8(jeMatch + 1, (byte)(sbyte)(match - (jeMatch + 2)));
+            c.Set8(jmpCmp + 1, (byte)(sbyte)(cmpLoop - (jmpCmp + 2)));
+            c.Set8(noMatch + 1, (byte)(sbyte)(done - (noMatch + 2)));
+            c.Set8(jnePass + 1, (byte)(sbyte)(pass - (jnePass + 2)));
+            c.Set8(jmpSpin + 1, (byte)(sbyte)(spin - (jmpSpin + 2)));
+
+            return c.ToArray();
+        }
+
+        // -------------------------------------------------------------------
         //  GetAdaptersAddresses wrapper: scramble the MAC of every adapter
         //  in the returned list before the caller sees it.
         // -------------------------------------------------------------------
@@ -1120,6 +1205,10 @@ namespace ExitLagPatch
         public bool Concurrency;
         public int ProtocolHooks;
         public uint ConcurrencyValue;
+        public int WatchLoaders;      // LoadLibraryW/ExW IAT hooks armed
+        public ulong TrampolineBase;
+        public ulong SeedSlot;
+        public ulong MailboxBase;     // goFlag(+0) / loadedFlag(+8) / name(+0x10)
     }
 
     internal static class Patcher
@@ -1193,9 +1282,22 @@ namespace ExitLagPatch
                         trampolineBase, ref offset);
                 }
 
-                report.Concurrency = InstallConcurrencyPatch(process, exeBase, out report.ConcurrencyValue);
+                report.Concurrency = InstallConcurrencyPatch(process, pid, exeBase, out report.ConcurrencyValue);
                 report.ProtocolHooks = InstallProtocolHooks(process, pid, trampolineBase,
                     ref offset, seedSlot, options);
+
+                if (report.ProtocolHooks == 0)
+                {
+                    // libexitlag.dll is lazy-loaded at login time on the
+                    // current client. Arm a loader hook so the identity
+                    // patches go in the instant it lands.
+                    ulong mailbox;
+                    report.WatchLoaders = InstallLoadLibWatch(process, pid, trampolineBase,
+                        ref offset, options, out mailbox);
+                    report.MailboxBase = mailbox;
+                }
+                report.TrampolineBase = trampolineBase;
+                report.SeedSlot = seedSlot;
             }
             finally
             {
@@ -1317,7 +1419,8 @@ namespace ExitLagPatch
             return ok;
         }
 
-        private static bool InstallConcurrencyPatch(IntPtr process, ulong moduleBase, out uint value)
+        private static bool InstallConcurrencyPatch(IntPtr process, uint pid, ulong moduleBase,
+            out uint value)
         {
             value = 0;
             Log.Step("Patch: hardware concurrency");
@@ -1327,7 +1430,26 @@ namespace ExitLagPatch
                 slot = Imports.FindSlot(process, moduleBase, "msvcp140.dll", "_Thrd_hardware_concurrency");
             if (slot == 0)
             {
-                Log.Warn("_Thrd_hardware_concurrency not imported - skipped.");
+                // The current client does not import it in the exe: walk every
+                // loaded module and take the first import that resolves to the
+                // same ucrt function.
+                foreach (Native.MODULEENTRY32W m in Proc.Modules(pid))
+                {
+                    if (string.Equals(m.szModule, ExitLagExe, StringComparison.OrdinalIgnoreCase)) continue;
+                    ulong other = (ulong)m.modBaseAddr.ToInt64();
+                    slot = Imports.FindSlot(process, other, "MSVCP140.dll", "_Thrd_hardware_concurrency");
+                    if (slot == 0)
+                        slot = Imports.FindSlot(process, other, "msvcp140.dll", "_Thrd_hardware_concurrency");
+                    if (slot != 0)
+                    {
+                        Log.Info("resolved via " + m.szModule);
+                        break;
+                    }
+                }
+            }
+            if (slot == 0)
+            {
+                Log.Warn("_Thrd_hardware_concurrency not imported anywhere - skipped.");
                 return false;
             }
 
@@ -1370,21 +1492,21 @@ namespace ExitLagPatch
         {
             Log.Step("Inline hooks: libexitlag identity entry points");
 
-            ulong libBase = 0;
-            for (int attempt = 0; attempt < 30; attempt++)
-            {
-                uint libSize;
-                libBase = Proc.ModuleBase(pid, LibModule, out libSize);
-                if (libBase != 0) break;
-                if (attempt == 0) Log.Info("waiting for libexitlag.dll to load...");
-                System.Threading.Thread.Sleep(500);
-            }
+            // No wait loop: the current client lazy-loads libexitlag.dll at
+            // login time. If it is not mapped yet the caller arms the
+            // LoadLibrary watch, which lands the hooks the moment it loads.
+            uint libSize;
+            ulong libBase = Proc.ModuleBase(pid, options.LibModule, out libSize);
+            if (libBase == 0) return 0;
+            return ArmIdentityAt(process, pid, trampolineBase, ref offset, seedSlot, options, libBase);
+        }
 
-            if (libBase == 0)
-            {
-                Log.Warn("libexitlag.dll never loaded - identity patch skipped.");
-                return 0;
-            }
+        // Installs the three identity hooks against a libexitlag image that
+        // is already mapped (either present at launch, or caught by the
+        // lazy-load watch). Prologue checks fail safe on stale RVAs.
+        private static int ArmIdentityAt(IntPtr process, uint pid, ulong trampolineBase,
+            ref int offset, ulong seedSlot, Options options, ulong libBase)
+        {
             Log.Hex("libexitlag base", libBase);
 
             ulong libImage = Proc.ImageSize(process, libBase);
@@ -1469,6 +1591,168 @@ namespace ExitLagPatch
                 Log.Info("the identity wipe alone still forces a fresh install id.");
             }
             return installed;
+        }
+
+        // -------------------------------------------------------------------
+        //  lazy-load watch
+        // -------------------------------------------------------------------
+        // The mailbox is carved from trampoline space AFTER every emitted
+        // hook body - it must never overlap code, or writing the name or
+        // the flags would corrupt a trampoline mid-flight. Layout inside
+        // the mailbox: +0x00 goFlag (patcher releases the client thread),
+        // +0x08 loadedFlag (wrapper signals a matching module landed),
+        // +0x10 the UTF-16 module name to match.
+        private static int InstallLoadLibWatch(IntPtr process, uint pid, ulong trampolineBase,
+            ref int offset, Options options, out ulong mailboxBase)
+        {
+            Log.Step("Lazy-load watch: LoadLibraryW/LoadLibraryExW");
+
+            string[] loaders = new string[] { "LoadLibraryExW", "LoadLibraryW" };
+
+            // 1. collect every slot first so the mailbox can be placed past
+            //    all wrapper emissions before any address gets baked in.
+            var targets = new List<ulong>();
+            var reals = new List<ulong>();
+            var labels = new List<string>();
+            foreach (Native.MODULEENTRY32W m in Proc.Modules(pid))
+            {
+                bool isExe = string.Equals(m.szModule, ExitLagExe, StringComparison.OrdinalIgnoreCase);
+                bool isQtCore = m.szModule != null &&
+                                m.szModule.StartsWith("Qt", StringComparison.OrdinalIgnoreCase) &&
+                                m.szModule.EndsWith("core.dll", StringComparison.OrdinalIgnoreCase);
+                if (!isExe && !isQtCore) continue;
+
+                ulong moduleBase = (ulong)m.modBaseAddr.ToInt64();
+                foreach (string fn in loaders)
+                {
+                    ulong slot = Imports.FindSlot(process, moduleBase, "KERNEL32.dll", fn);
+                    if (slot == 0) slot = Imports.FindSlot(process, moduleBase, "kernel32.dll", fn);
+                    if (slot == 0) continue;
+
+                    byte[] current = Proc.Read(process, slot, 8);
+                    if (current == null) continue;
+                    ulong realFunction = Proc.ReadU64(current, 0);
+                    if (realFunction == 0) continue;
+
+                    targets.Add(slot);
+                    reals.Add(realFunction);
+                    labels.Add(fn + " in " + m.szModule);
+                }
+            }
+
+            if (targets.Count == 0)
+            {
+                mailboxBase = 0;
+                Log.Warn("no LoadLibraryW/ExW import found to hook.");
+                return 0;
+            }
+
+            // 2. mailbox sits past the wrappers (each wrapper is < 0x100
+            //    bytes; reserve generously so the name write stays inside).
+            int wrapperRoom = targets.Count * 0x100;
+            ulong mailbox = trampolineBase + (ulong)(((offset + wrapperRoom + 15) & ~15) + 0x100);
+            mailboxBase = mailbox;
+            ulong goFlag = mailbox;
+            ulong loadedFlag = mailbox + 8;
+            ulong nameAddress = mailbox + 0x10;
+
+            Proc.Write(process, goFlag, new byte[8]);
+            Proc.Write(process, loadedFlag, new byte[8]);
+            Proc.Write(process, nameAddress, Encoding.Unicode.GetBytes(options.LibModule + "\0"));
+
+            // 3. emit one wrapper per slot, each baking the real function
+            //    it captured plus the shared mailbox addresses.
+            int armed = 0;
+            for (int i = 0; i < targets.Count; i++)
+            {
+                byte[] wrapper = Payload.LoadLibHook(reals[i], nameAddress, goFlag, loadedFlag);
+                ulong wrapperAddress = trampolineBase + (ulong)offset;
+                if (!Proc.Write(process, wrapperAddress, wrapper)) continue;
+                offset += wrapper.Length;
+                offset = (offset + 15) & ~15;
+
+                uint old;
+                if (!Native.VirtualProtectEx(process, new IntPtr((long)targets[i]), new IntPtr(8),
+                    Native.PAGE_READWRITE, out old)) continue;
+                bool ok = Proc.Write(process, targets[i], BitConverter.GetBytes(wrapperAddress));
+                uint ignored;
+                Native.VirtualProtectEx(process, new IntPtr((long)targets[i]), new IntPtr(8), old, out ignored);
+
+                if (ok)
+                {
+                    armed++;
+                    Log.Ok(labels[i] + " armed");
+                }
+            }
+
+            if (armed == 0) Log.Warn("no LoadLibraryW/ExW wrapper could be written.");
+            return armed;
+        }
+
+        // Blocks while the client is at its login screen. The moment the
+        // client thread loads the identity library, the wrapper spins on
+        // goFlag, this loop lands the identity hooks, then releases it -
+        // zero race between the load and the patch.
+        public static void WatchAndArmIdentity(IntPtr process, uint pid, Report report, Options options)
+        {
+            Log.Info(options.LibModule + " is not loaded yet - LOG IN NOW.");
+            Log.Info("the identity hooks arm the instant the client loads it;");
+            Log.Info("this window stays open and keeps watching - close it when done.");
+
+            ulong trampolineBase = report.TrampolineBase;
+            ulong goFlag = report.MailboxBase;
+            ulong loadedFlag = report.MailboxBase + 8;
+            // Identity trampolines emit past the mailbox (flags + name live
+            // there); starting inside or before it would smash the handshake.
+            int offset = (int)(report.MailboxBase - trampolineBase) + 0x100;
+            string reported = null;
+            int tick = 0;
+
+            for (; ; )
+            {
+                System.Threading.Thread.Sleep(25);
+
+                byte[] box = Proc.Read(process, loadedFlag, 8);
+                if (box == null || Proc.ReadU64(box, 0) == 0)
+                {
+                    // Every few seconds: wildcard watch for a renamed identity
+                    // library, so a client update degrades loudly, not silently.
+                    if (++tick % 160 == 0)
+                    {
+                        foreach (Native.MODULEENTRY32W m in Proc.Modules(pid))
+                        {
+                            string n = m.szModule;
+                            if (n == null) continue;
+                            if (!n.ToLowerInvariant().Contains("exitlag")) continue;
+                            if (string.Equals(n, ExitLagExe, StringComparison.OrdinalIgnoreCase)) continue;
+                            if (reported == n) continue;
+                            reported = n;
+                            Log.Warn("module '" + n + "' looks like the identity library.");
+                            Log.Info("if the trial still refuses, rerun with -dll " + n);
+                        }
+                    }
+                    continue;
+                }
+
+                uint libSize;
+                ulong libBase = Proc.ModuleBase(pid, options.LibModule, out libSize);
+                if (libBase == 0) continue;   // load still settling
+
+                byte[] site = Proc.Read(process, libBase + options.RvaStart, 2);
+                bool alreadyArmed = site != null && site[0] == 0xFF && site[1] == 0x25;
+                if (!alreadyArmed)
+                {
+                    int count = ArmIdentityAt(process, pid, trampolineBase, ref offset,
+                        report.SeedSlot, options, libBase);
+                    if (count > 0) Log.Ok("identity armed on lazy load: " + count + " entry point(s)");
+                }
+
+                // Release the client thread whatever happened - a failed arm
+                // must not hang the login forever; the prologue check and the
+                // warnings above tell the user why.
+                Proc.Write(process, goFlag, BitConverter.GetBytes((ulong)1));
+                Proc.Write(process, loadedFlag, new byte[8]);
+            }
         }
 
         // 14-byte absolute jmp, nop-padded to the stolen length.
@@ -1885,6 +2169,14 @@ namespace ExitLagPatch
 
                     Report report = Patcher.Run(process, pid, _opts);
                     Summary(report, mode);
+
+                    if (report.WatchLoaders > 0 && report.ProtocolHooks == 0)
+                    {
+                        // Blocks until the client loads the identity library
+                        // (or the window is closed). The handle must stay open
+                        // for the whole watch, so this lives inside the try.
+                        Patcher.WatchAndArmIdentity(process, pid, report, _opts);
+                    }
                 }
                 finally { Native.CloseHandle(process); }
 
@@ -1909,9 +2201,16 @@ namespace ExitLagPatch
                 report.Concurrency ? report.ConcurrencyValue + " threads" : "unpatched");
             Row(report.ProtocolHooks > 0, "libexitlag identity",
                 report.ProtocolHooks + " entry point(s)");
+            if (report.ProtocolHooks == 0 && report.WatchLoaders > 0)
+                Row(true, "lazy-load watch", report.WatchLoaders + " loader hook(s) - arms on login");
 
             Console.WriteLine();
-            Log.Ok("new device identity is live for this run.");
+            if (report.ProtocolHooks > 0)
+                Log.Ok("new device identity is live for this run.");
+            else if (report.WatchLoaders > 0)
+                Log.Ok("identity is live the moment the client loads libexitlag.");
+            else
+                Log.Warn("identity hooks could not be armed this run.");
             Log.Info("create the account now - the id resets when ExitLag restarts.");
             if (mode == "run") Log.Info("run again (no -nowipe) for the next account.");
         }
@@ -2042,6 +2341,7 @@ namespace ExitLagPatch
                         case "nolaunch": options.NoLaunch = true; break;
                         case "quiet": options.Quiet = true; break;
                         case "rva":
+                        {
                             if (i + 1 < args.Length)
                             {
                                 string[] parts = args[++i].Split(',');
@@ -2054,6 +2354,11 @@ namespace ExitLagPatch
                                 }
                                 else Log.Warn("-rva wants <start>,<login>,<getter>");
                             }
+                            break;
+                        }
+                        case "dll":
+                            if (i + 1 < args.Length) options.LibModule = args[++i];
+                            else Log.Warn("-dll wants a module name");
                             break;
                         case "h":
                         case "help":
@@ -2109,6 +2414,7 @@ namespace ExitLagPatch
             Console.WriteLine("    -noLaunch        do not start ExitLag");
             Console.WriteLine("    -quiet           no pause at the end");
             Console.WriteLine("    -rva s,l,g       override libexitlag RVAs (hex)");
+            Console.WriteLine("    -dll name        identity module to watch (default libexitlag.dll)");
             Console.WriteLine();
             Console.WriteLine("  run as administrator, x64 build");
         }
