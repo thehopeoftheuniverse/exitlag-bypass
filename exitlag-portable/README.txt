@@ -107,6 +107,29 @@ WHAT THIS DOES NOT TOUCH
   kernel hands out directly. If the server ever starts keying on those, this
   approach cannot follow without a driver or a hypervisor.
 
+FIXES (latest pass)
+-------------------
+1. hwid hooks (API::start / API::login_again / API::get_user_hwid) read the
+   SplitMix result from ecx instead of rax. Heap alignment made the nibble
+   always 0, so every hwid string was "0000..." on every machine, every run -
+   the identity never changed. Fixed to read eax.
+2. GetAdaptersAddresses wrapper used wrong IP_ADAPTER_ADDRESSES offsets:
+   the type check compared the MTU (+0x58) instead of IfType (+0x5C), and
+   the MAC write / local-bit used +0x50 - the last 4 bytes of the address
+   array plus the Flags dword. The first 4 real MAC bytes leaked and Flags
+   got corrupted. Fixed to +0x4C / +0x5C.
+3. The ExitLag.exe-side IAT hook searched for imports from "ExitLag.exe" -
+   a module never imports from itself, so that hook never armed. Now tries
+   IPHLPAPI.DLL / iphlpapi.dll like the Qt6Network one.
+4. -nowipe aliased to -attach and never launched ExitLag. It now skips the
+   wipe and launches as documented.
+5. The getter hook validates its 14-byte patch window first (GetterPatchSafe):
+   a short get_user_hwid without int3 padding is skipped with a warning
+   instead of corrupting the next function.
+
+The committed ExitLagPatch.exe was rebuilt from the fixed source (net48,
+x64). build.cmd on Windows reproduces it with the stock csc.
+
 NOTE ON ANTIVIRUS
 -----------------
 The exe opens another process, allocates memory in it and patches code. That

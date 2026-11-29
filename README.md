@@ -55,3 +55,42 @@ RVA recovery path and the `-rva` override.
   on an instruction boundary (`-emit` writes them for inspection)
 - `API::start` / `API::login_again` hook RVAs are validated against the
   function prologue; a stale RVA fails safe instead of corrupting the process
+
+## Fixed in this pass
+
+Five real bugs, all found in source and all verified against the emitted
+shellcode (`-emit` + a full x64 disassembly):
+
+1. **hwid hooks read the mix result from the wrong register.** `API::start`,
+   `API::login_again` and `API::get_user_hwid` all did `mov r9d, ecx` after
+   the SplitMix64 sequence — but the sequence leaves its result in `rax`.
+   Every hwid character came from the low nibble of the `this` pointer
+   (heap-aligned, so always 0): the hwid strings were an all-`'0'` repeat on
+   every machine and every run. The server kept seeing the same device and
+   the trial never reset. Now reads `eax`.
+2. **`GetAdaptersAddresses` wrapper patched the wrong struct offsets.** The
+   type filter compared `+0x58` (the MTU — always ≥ 6, so it never filtered)
+   instead of `+0x5C` (`IfType`), and the MAC write / locally-administered
+   bit used `+0x50` — which is `PhysicalAddress[4..7]` plus the first two
+   bytes of `Flags`. First 4 real MAC bytes leaked every run and the adapter
+   `Flags` dword got corrupted. Now `+0x4C` (the `PhysicalAddress` array)
+   and `+0x5C`.
+3. **The ExitLag.exe-side IAT hook could never install.** It looked for
+   imports from `"ExitLag.exe"` — a module never imports from itself, so the
+   exe's own `GetAdaptersAddresses` reads kept seeing real MACs. Now tries
+   `IPHLPAPI.DLL` / `iphlpapi.dll`, same as the Qt6Network hook.
+4. **`-nowipe` never launched.** It aliased to `-attach`, which refuses to
+   start ExitLag — contradicting the documented "launch + patch, keep stored
+   identity". It now skips the wipe and still launches.
+5. **The getter patch could overrun a short function.** The 14-byte jump was
+   written without checking the window; a trivial `lea; ret` getter would
+   spill into the next function. `GetterPatchSafe` now requires a long
+   window or int3 padding to the next boundary, and skips (with a warning)
+   otherwise.
+
+`exitlag-portable/ExitLagPatch.exe` was rebuilt from the fixed source
+(.NET Framework 4.8 target, x64, Roslyn — `build.cmd` on Windows produces
+the same binary with the stock csc). The four `-emit` blobs were regenerated
+and decoded after the fix: `mov %eax,%r9d` lands after each SplitMix tail,
+`cmpl $0x6,0x5c(%rcx)` / `lea 0x4c(%rcx)` / `andb`/`orb 0x4c(%rcx)` all
+confirmed, no stale `ecx` read left anywhere.

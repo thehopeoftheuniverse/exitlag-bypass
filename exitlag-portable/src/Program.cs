@@ -53,6 +53,7 @@ namespace ExitLagPatch
     {
         public string Mode = "run";
         public bool NoLaunch;
+        public bool NoWipe;
         public bool Quiet;
         public string DumpDir = "dump";
         public ulong RvaStart = 0x65B90;
@@ -824,7 +825,7 @@ namespace ExitLagPatch
 
                 SplitMix(c);
 
-                c.E(0x41, 0x89, 0xC9);                        // mov r9d, ecx
+                c.E(0x41, 0x89, 0xC1);                        // mov r9d, eax
                 c.E(0x41, 0x83, 0xE1, 0x0F);                  // and r9d, 0xF
                 c.E(0x41, 0x83, 0xF9, 0x0A);                  // cmp r9d, 10
                 c.E(0x72, 0x06);                              // jb digit
@@ -911,7 +912,7 @@ namespace ExitLagPatch
 
             SplitMix(c);
 
-            c.E(0x41, 0x89, 0xC9);
+            c.E(0x41, 0x89, 0xC1);   // mov r9d, eax  (mix output lives in eax)
             c.E(0x41, 0x83, 0xE1, 0x0F);
             c.E(0x41, 0x83, 0xF9, 0x0A);
             c.E(0x72, 0x06);
@@ -980,7 +981,7 @@ namespace ExitLagPatch
             c.E(0x00, 0x00, 0x00, 0x00);
 
             c.E(0x49, 0x89, 0xCB);                      // mov r11, rcx
-            c.E(0x83, 0x79, 0x58, 0x06);                // cmp dword [rcx+0x58], 6
+            c.E(0x83, 0x79, 0x5C, 0x06);                // cmp dword [rcx+0x5C], 6  (IfType)
             int jbNext = c.Length;
             c.E(0x72, 0x00);
 
@@ -988,7 +989,7 @@ namespace ExitLagPatch
             c.E(0x33, 0xC2);                            // xor eax, edx
             c.E(0x0D, 0x01, 0x00, 0x00, 0x00);          // or eax, 1
             c.E(0x44, 0x8B, 0xD0);                      // mov r10d, eax
-            c.E(0x4C, 0x8D, 0x41, 0x50);                // lea r8, [rcx+0x50]
+            c.E(0x4C, 0x8D, 0x41, 0x4C);                // lea r8, [rcx+0x4C]  (PhysicalAddress)
             c.E(0x41, 0xB9, 0x06, 0x00, 0x00, 0x00);    // mov r9d, 6
 
             int macLoop = c.Length;
@@ -1002,8 +1003,8 @@ namespace ExitLagPatch
             c.E(0x41, 0xFF, 0xC9);                          // dec r9d
             c.E(0x75, (byte)(sbyte)(macLoop - (c.Length + 2)));
 
-            c.E(0x80, 0x61, 0x50, 0xFE);                // and byte [rcx+0x50], 0xFE
-            c.E(0x80, 0x49, 0x50, 0x02);                // or  byte [rcx+0x50], 0x02
+            c.E(0x80, 0x61, 0x4C, 0xFE);                // and byte [rcx+0x4C], 0xFE
+            c.E(0x80, 0x49, 0x4C, 0x02);                // or  byte [rcx+0x4C], 0x02
 
             int next = c.Length;
             c.Set8(jbNext + 1, (byte)(sbyte)(next - (jbNext + 2)));
@@ -1163,11 +1164,11 @@ namespace ExitLagPatch
             {
                 report.StartOptions = InstallStartOptionsHook(process, exeBase, exeSize,
                     trampolineBase, ref offset, counterSlot);
-                report.Adapters = InstallAdapterHook(process, exeBase, "ExitLag.exe",
+                report.Adapters = InstallAdapterHook(process, exeBase, "IPHLPAPI.DLL",
                     trampolineBase, ref offset);
                 if (!report.Adapters)
                 {
-                    report.Adapters = InstallAdapterHook(process, exeBase, "exitlag.exe",
+                    report.Adapters = InstallAdapterHook(process, exeBase, "iphlpapi.dll",
                         trampolineBase, ref offset);
                 }
 
@@ -1431,7 +1432,11 @@ namespace ExitLagPatch
 
             ulong getter = libBase + options.RvaGetter;
             Log.Hex("API::get_user_hwid @", getter);
-            if (Proc.Read(process, getter, 8) != null)
+            if (!GetterPatchSafe(process, getter))
+            {
+                Log.Warn("get_user_hwid window is not safely patchable - skipped.");
+            }
+            else
             {
                 byte[] code = Payload.GetterHook(seedSlot);
                 ulong codeAddress = trampolineBase + (ulong)offset;
@@ -1479,6 +1484,25 @@ namespace ExitLagPatch
 
             if (ok) Native.FlushInstructionCache(process, new IntPtr((long)site), new IntPtr(stolenLength));
             return ok;
+        }
+
+        // A 14-byte jump needs 14 bytes of patchable space. A short getter
+        // padded with int3 up to the next function is fine; a window that rets
+        // mid-jump without trailing padding would spill into the neighbour,
+        // so the hook is skipped instead of corrupting whatever follows.
+        private static bool GetterPatchSafe(IntPtr process, ulong getter)
+        {
+            byte[] head = Proc.Read(process, getter, 16);
+            if (head == null) return false;
+
+            int ret = -1;
+            for (int i = 0; i < 14; i++)
+                if (head[i] == 0xC3) { ret = i; break; }
+            if (ret < 0) return true;
+
+            for (int i = ret + 1; i < 14; i++)
+                if (head[i] != 0xCC) return false;
+            return true;
         }
 
         // -------------------------------------------------------------------
@@ -1777,7 +1801,7 @@ namespace ExitLagPatch
                 {
                     if (mode == "run")
                     {
-                        Wipe.Run();
+                        if (!_opts.NoWipe) Wipe.Run();
                         if (!_opts.NoLaunch) Launch();
                         pid = WaitForProcess(30);
                     }
@@ -1983,7 +2007,7 @@ namespace ExitLagPatch
                         case "verify": options.Mode = "verify"; break;
                         case "dump": options.Mode = "dump"; break;
                         case "emit": options.Mode = "emit"; break;
-                        case "nowipe": options.Mode = "attach"; break;
+                        case "nowipe": options.NoWipe = true; break;
                         case "nolaunch": options.NoLaunch = true; break;
                         case "quiet": options.Quiet = true; break;
                         case "rva":
