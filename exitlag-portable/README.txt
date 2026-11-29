@@ -126,6 +126,18 @@ FIXES (latest pass)
 5. The getter hook validates its 14-byte patch window first (GetterPatchSafe):
    a short get_user_hwid without int3 padding is skipped with a warning
    instead of corrupting the next function.
+6. The hwid char loops kept their write cursor in rax - the register
+   SplitMix64 returns its result in. The first char write dereferenced the
+   mix output and would crash the live client the moment the hook fired.
+   The cursor now lives in a pushed/restored r12 (mov r12, rax staging,
+   mov [r12], r9b / inc r12).
+
+A full offline integration rig now runs the patcher against synthetic
+x64 PE targets (real headers/imports/prologues) through a win32 emulator,
+then executes the patched shellcode natively and asserts every effect.
+Last run: 26/26 green - fields scrambled, hwid consistent across entry
+points, MAC scrambled at +0x4C with Flags/Mtu untouched, IfType filter
+working, per-run reseeding confirmed.
 
 The committed ExitLagPatch.exe was rebuilt from the fixed source (net48,
 x64). build.cmd on Windows reproduces it with the stock csc.

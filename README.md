@@ -58,8 +58,9 @@ RVA recovery path and the `-rva` override.
 
 ## Fixed in this pass
 
-Five real bugs, all found in source and all verified against the emitted
-shellcode (`-emit` + a full x64 disassembly):
+Six real bugs, five found in source review and one found by executing the
+patched shellcode against a synthetic x64 target (see the live-test section
+below):
 
 1. **hwid hooks read the mix result from the wrong register.** `API::start`,
    `API::login_again` and `API::get_user_hwid` all did `mov r9d, ecx` after
@@ -87,6 +88,38 @@ shellcode (`-emit` + a full x64 disassembly):
    spill into the next function. `GetterPatchSafe` now requires a long
    window or int3 padding to the next boundary, and skips (with a warning)
    otherwise.
+6. **The hwid char loops wrote through a register SplitMix destroys.**
+   `API::start`, `API::login_again` and `API::get_user_hwid` kept their
+   write cursor in `rax` — the same register the SplitMix64 sequence uses
+   to return its result. The first character write dereferenced the mix
+   output: a guaranteed access violation inside the live client the moment
+   the hook fired. The cursor now lives in a pushed/restored `r12`
+   (`mov r12, rax` staging, `mov [r12], r9b` / `inc r12` in the loop),
+   ABI-safe on both hook bodies.
+
+## Offline live test (runs on a Linux bench)
+
+A full integration rig now exists alongside the tooling:
+
+- two structurally-real x64 PE images (real DOS/PE32+ headers, real import
+  descriptors, hint/name tables and IAT slots; the exact StartOptions
+  call-site pattern; the exact libexitlag prologues and the padded getter)
+- a win32 emulator (.so) that backs the patcher's `kernel32`/`advapi32`
+  P/Invokes with a fixed RWX arena, handed over through a
+  `DllImportResolver` — the patcher's own code does the scanning, import
+  walking, trampoline emission and site patching against genuine PE bytes
+- a native-execution stage: the patched shellcode runs on the host CPU
+  under the win64 ABI (ctx thunk), and every functional effect is asserted
+
+Last run: **26/26 green** — site jmp and IAT slot patches verified in the
+arena; StartOptions fields scrambled as wide hex and reseeded per run; the
+seven narrow `std::string` hwid fields scrambled as 32-char hex, pairwise
+distinct, byte-identical between `API::start` and `API::login_again`;
+`get_user_hwid` returns `this+0x50` with its string scrambled and
+byte-equal to protobuf field 1 (the per-launch seedSlot consistency); the
+adapter wrapper scrambles the MAC at `+0x4C` with the locally-administered
+bit set while leaving `Flags`/`Mtu`/`IfType` untouched, filters `IfType<6`,
+and re-randomizes per call; the concurrency stub reads `mov eax,n ; ret`.
 
 `exitlag-portable/ExitLagPatch.exe` was rebuilt from the fixed source
 (.NET Framework 4.8 target, x64, Roslyn — `build.cmd` on Windows produces

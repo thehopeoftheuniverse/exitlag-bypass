@@ -787,6 +787,7 @@ namespace ExitLagPatch
             c.E(0x51);                                  // push rcx
             c.E(0x52);                                  // push rdx
             c.E(0x41, 0x50);                            // push r8
+            c.E(0x41, 0x54);                            // push r12 (write cursor)
 
             c.E(0x4D, 0x8B, 0xD8);                      // mov r11, r8
             c.E(0x49, 0x81, 0xC3, 0x88, 0x00, 0x00, 0x00);  // add r11, 0x88
@@ -821,6 +822,10 @@ namespace ExitLagPatch
                 ClipWideLength(c);
                 ResolveWideBuffer(c);
 
+                // SplitMix leaves its result in rax, so the write cursor
+                // cannot live there: stage the buffer pointer in r12.
+                c.E(0x49, 0x89, 0xC4);                        // mov r12, rax
+
                 int loop = c.Length;
 
                 SplitMix(c);
@@ -832,8 +837,8 @@ namespace ExitLagPatch
                 c.E(0x41, 0x83, 0xC1, 0x57);                  // add r9d, 'a'-10
                 c.E(0xEB, 0x04);
                 c.E(0x41, 0x83, 0xC1, 0x30);                  // add r9d, '0'
-                c.E(0x44, 0x88, 0x08);                        // mov [rax], r9b
-                c.E(0x48, 0xFF, 0xC0);                        // inc rax
+                c.E(0x45, 0x88, 0x0C, 0x24);                  // mov [r12], r9b
+                c.E(0x49, 0xFF, 0xC4);                        // inc r12
                 c.E(0x49, 0xFF, 0xC8);                        // dec r8
 
                 int loopDelta = loop - (c.Length + 2);
@@ -854,6 +859,7 @@ namespace ExitLagPatch
                 c.Set32(jzSkip + 2, skipDistance);
             }
 
+            c.E(0x41, 0x5C);                            // pop r12
             c.E(0x41, 0x58);                            // pop r8
             c.E(0x5A);                                  // pop rdx
             c.E(0x59);                                  // pop rcx
@@ -879,6 +885,7 @@ namespace ExitLagPatch
             c.E(0x50); c.E(0x51); c.E(0x52);
             c.E(0x41, 0x50); c.E(0x41, 0x51);
             c.E(0x41, 0x52); c.E(0x41, 0x53);
+            c.E(0x41, 0x54);                            // push r12 (write cursor)
 
             c.E(0x49, 0x89, 0xC3);                      // mov r11, rax
 
@@ -908,6 +915,9 @@ namespace ExitLagPatch
             ClipWideLength(c);
             ResolveWideBuffer(c);
 
+            // SplitMix leaves its result in rax: cursor in r12, not rax.
+            c.E(0x49, 0x89, 0xC4);   // mov r12, rax
+
             int loop = c.Length;
 
             SplitMix(c);
@@ -919,9 +929,9 @@ namespace ExitLagPatch
             c.E(0x41, 0x83, 0xC1, 0x57);
             c.E(0xEB, 0x04);
             c.E(0x41, 0x83, 0xC1, 0x30);
-            c.E(0x44, 0x88, 0x08);
-            c.E(0x48, 0xFF, 0xC0);
-            c.E(0x49, 0xFF, 0xC8);
+            c.E(0x45, 0x88, 0x0C, 0x24);   // mov [r12], r9b
+            c.E(0x49, 0xFF, 0xC4);         // inc r12
+            c.E(0x49, 0xFF, 0xC8);         // dec r8
 
             int loopDelta = loop - (c.Length + 2);
             if (loopDelta < -128)
@@ -939,6 +949,7 @@ namespace ExitLagPatch
             int skip = c.Length;
             c.Set32(jzSkip + 2, skip - (jzSkip + 6));
 
+            c.E(0x41, 0x5C);   // pop r12
             c.E(0x41, 0x5B); c.E(0x41, 0x5A); c.E(0x41, 0x59);
             c.E(0x41, 0x58); c.E(0x5A); c.E(0x59); c.E(0x58);
             c.E(0xC3);
